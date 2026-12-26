@@ -360,7 +360,7 @@ function missionView(app, go) {
     n.append(el(`i.ik-ms${done.has(c.id) ? '.ok' : pend.has(c.id) ? '.now' : ''}`, { text: done.has(c.id) ? '達成' : pend.has(c.id) ? '育成中' : '+1' }));
     return n;
   }));
-  const claim = (id) => { const n = I.claimQuest(p, id, today); if (n) { save(app); sound.play('win'); toast(`ウイコイン +${n}`); app.render(); } };
+  const claim = (id) => { const n = I.claimQuest(p, id, today); if (n) { save(app); sound.play('coin'); toast(`ウイコイン +${n}`); app.render(); } };
   const row = (q) => el(`div.ik-quest${q.got ? '.got' : q.ready ? '.ready' : ''}`, [
     el('div.ik-quest-t', [el('b', { text: q.label }), el('span.ik-quest-bar', [el('i', { style: `width:${(q.have / q.need) * 100}%` })]), el('small', { text: `${q.have} / ${q.need}` })]),
     el('span.ik-quest-c', [ic('wcoin', 18), el('b', { text: `×${q.coins}` })]),
@@ -386,7 +386,7 @@ function missionView(app, go) {
   return [
     coinHowto(app, go),
     bar,
-    qs.ready ? el('div.ik-gbtns', [button(`まとめて受け取る（${qs.ready}）`, () => { const n = I.claimAllQuests(p, today); if (n) { save(app); sound.play('win'); toast(`ウイコイン +${n}`); app.render(); } }, { cls: 'primary' })]) : null,
+    qs.ready ? el('div.ik-gbtns', [button(`まとめて受け取る（${qs.ready}）`, () => { const n = I.claimAllQuests(p, today); if (n) { save(app); sound.play('coin'); toast(`ウイコイン +${n}`); app.render(); } }, { cls: 'primary' })]) : null,
     ...body,
   ];
 }
@@ -715,7 +715,7 @@ function shardPanel(app, go) {
         if (!await ask(`余りのカード ${n} 枚をかけら ${spare} に替える？（覚醒 MAX の 5 枚は残る）`, { ok: '替える', cancel: 'やめる' })) return;
         const got = I.shardSpare(p);
         save(app);
-        sound.play('win');
+        sound.play('coin');
         toast(`かけら +${got}`);
         go('cards');
       }, { cls: 'primary', disabled: !n }),
@@ -734,7 +734,7 @@ function shardActions(app, c, close) {
     el('span.ik-shardn.sm', [el('span.gem'), el('b', { text: I.shardsOf(p).toLocaleString() })]),
     spare ? button(`余り ${spare} 枚をかけらに（+${spare * I.SHARD_VALUE[c.rar]}）`, () => {
       const got = I.shardSpare(p, c.id);
-      save(app); sound.play('win'); toast(`かけら +${got}`); redo();
+      save(app); sound.play('coin'); toast(`かけら +${got}`); redo();
     }) : null,
     (p.cards[c.id] ?? 0) >= I.KEEP ? el('small', { text: '覚醒 MAX（これ以上は交換できない）' }) : button(`かけら ${cost} で 1 枚交換`, () => {
       const g = I.buyWithShards(p, c.id);
@@ -1535,7 +1535,7 @@ function skillEffects(R, race, fx, view) {
     lane = (lane + 1) % 3;
     fx.appendChild(node);
     later(() => node.remove(), c.mine ? 1900 : 1500);
-    if (c.mine) sound.play('win');
+    if (c.mine) sound.play('skill');
     view.flare(c.id, { color: c.unique ? 0xffc83a : c.mine ? 0x5ec8ff : 0xff6a6a, big: c.unique, fx: kind, untilS: c.unique ? c.until : null });
   };
   return {
@@ -2653,7 +2653,7 @@ function rivalView(app, go) {
   const skip = () => {
     const n = I.rivalSkip(p, B.star, today);
     save(app);
-    sound.play('win');
+    sound.play('coin');
     toast(`スキップ：ウイコイン +${n}（今日 ${I.rivalState(p, today).got}/${I.RIVAL_DAILY}）`);
     go('rival');
   };
