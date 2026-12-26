@@ -56,24 +56,26 @@ export function makeWind({ count = 26, seed = 7, zRange = [-7, 3.5], color = 0xf
     blending: blending === 'add' ? THREE.AdditiveBlending : THREE.NormalBlending, side: THREE.DoubleSide,
     toneMapped: false,
   });
+  // 全部の筋を 1 つの形に入れる（1 本ずつ別のメッシュだと、2 頭ぶんで 54 回の描画になった）
+  const V = (N + 1) * 2;
+  const pos = new Float32Array(count * V * 3);
+  const uv = new Float32Array(count * V * 2);
+  const idx = [];
   const streaks = [];
   for (let i = 0; i < count; i++) {
-    const pos = new Float32Array((N + 1) * 2 * 3);
-    const uv = new Float32Array((N + 1) * 2 * 2);
-    const idx = [];
     for (let k = 0; k <= N; k++) {
-      uv.set([k / N, 0, k / N, 1], k * 4);
-      if (k < N) { const a = k * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+      uv.set([k / N, 0, k / N, 1], (i * V + k * 2) * 2);
+      if (k < N) { const a = i * V + k * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
     }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    geo.setIndex(idx);
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.frustumCulled = false;
-    group.add(mesh);
-    streaks.push({ mesh, geo, pos, ...spawn(rnd, zRange, true, width) });
+    streaks.push({ at: i * V * 3, ...spawn(rnd, zRange, true, width) });
   }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  group.add(mesh);
 
   const cam = new THREE.Vector3();
   const inv = new THREE.Matrix4();
@@ -110,14 +112,16 @@ export function makeWind({ count = 26, seed = 7, zRange = [-7, 3.5], color = 0xf
         toCam.subVectors(cam, p);
         const near = Math.min(1, Math.max(0, (toCam.length() - 1.2) / 2.5));
         w.crossVectors(d, toCam).normalize().multiplyScalar(s.width * near * (0.35 + 0.65 * Math.sin(Math.PI * t)));
-        s.pos.set([p.x - w.x, p.y - w.y, p.z - w.z, p.x + w.x, p.y + w.y, p.z + w.z], k * 6);
+        const j = s.at + k * 6;
+        pos[j] = p.x - w.x; pos[j + 1] = p.y - w.y; pos[j + 2] = p.z - w.z;
+        pos[j + 3] = p.x + w.x; pos[j + 4] = p.y + w.y; pos[j + 5] = p.z + w.z;
       }
-      s.geo.attributes.position.needsUpdate = true;
     }
+    geo.attributes.position.needsUpdate = true;
   }
 
   function dispose() {
-    for (const s of streaks) s.geo.dispose();
+    geo.dispose();
     mat.dispose();
   }
 

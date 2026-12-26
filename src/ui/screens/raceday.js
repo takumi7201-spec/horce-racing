@@ -10,7 +10,7 @@ import { createRaceView, CAMERAS } from '../../render3d/raceview.js';
 import { horseImg } from '../horse-sprite.js';
 import { showResult } from './races.js';
 import * as sound from '../sound.js';
-import { createRaceHud } from '../racehud.js';
+import { createRaceHud, updateRankRow } from '../racehud.js';
 
 export function raceDayScreen(app) {
   const races = app.params.races ?? [];
@@ -149,11 +149,8 @@ function watchView(app, race, races, idx, next) {
       for (const r of st.ranked) {
         const row = rows.get(r.id);
         if (!row) continue;
-        row.style.order = r.order;
-        row.dataset.n = r.order;
         // 上位に加え、自分の馬は圏外でも出す（位置取りが分かる）
-        row.hidden = !(r.order <= shown || mineSet.has(r.id) || r.id === view.focus);
-        row.lastChild.textContent = r.gap < 0.1 ? '先頭' : `${r.gap.toFixed(1)}m`;
+        updateRankRow(row, r, !(r.order <= shown || mineSet.has(r.id) || r.id === view.focus));
       }
     };
     void info;

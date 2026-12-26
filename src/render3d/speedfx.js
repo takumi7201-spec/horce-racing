@@ -57,146 +57,147 @@ export function makeSpeedLines() {
   };
 }
 
-let clodTex = null;
-function clodTexture() {
-  if (clodTex) return clodTex;
-  const c = document.createElement('canvas');
-  c.width = c.height = 32;
-  const g = c.getContext('2d');
-  const gr = g.createRadialGradient(16, 16, 0, 16, 16, 15);
-  gr.addColorStop(0, 'rgba(255,255,255,1)');
-  gr.addColorStop(0.55, 'rgba(255,255,255,0.85)');
-  gr.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = gr;
-  g.fillRect(0, 0, 32, 32);
-  clodTex = new THREE.CanvasTexture(c);
-  return clodTex;
-}
-
 /**
- * 蹴り上げ。粒は使い回しの 1 つの組（スプライト 220 個）。粒の時間はレースの時間で進める（スローで一緒に遅くなる）。
- * dirt なら砂（明るい茶）と砂煙（大きく淡い）、芝なら濃い緑と土の塊。
+ * 蹴り上げ。粒は 1 つの点の組（THREE.Points）で 220 個をまとめて描く（以前はスプライト 220 枚で、呼び出しも 220 回だった）。
+ * 粒の時間はレースの時間で進める（スローで一緒に遅くなる）。
+ * dirt なら砂（明るい茶）と砂煙（大きく淡い）、芝なら濃い緑と土の塊。wet は濡れ具合（泥は暗く、砂煙は立たない）。
  */
-export function makeKickup(dirt) {
-  const group = new THREE.Group();
+export function makeKickup(dirt, wet = 0) {
   const N = 220;
-  const cols = dirt ? [0x9a7650, 0xb08d63, 0x7d5c3c] : [0x3d5e2a, 0x4f7434, 0x5a4630];
+  const cols = (dirt ? [0x8a6842, 0xa9855a, 0x6d4f32] : [0x3b5c22, 0x4f7a2e, 0x4c3a24]).map((c) => new THREE.Color(c).multiplyScalar(1 - wet * 0.4));
+  const puffCol = new THREE.Color(0xc3a67c);
+  const pos = new Float32Array(N * 3), col = new Float32Array(N * 4), size = new Float32Array(N);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aCol', new THREE.BufferAttribute(col, 4).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1).setUsage(THREE.DynamicDrawUsage));
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: { uPx: { value: 500 } },
+    vertexShader: `
+      attribute vec4 aCol; attribute float aSize; varying vec4 vC; varying float vHard; varying float vRot; uniform float uPx;
+      void main() {
+        vC = aCol; vHard = step(aSize, 0.4); vRot = position.x * 7.0 + position.y * 11.0;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = aSize > 0.0 ? aSize * uPx * projectionMatrix[1][1] / max(0.3, -mv.z) : 0.0;
+        if (aSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec4 vC; varying float vHard; varying float vRot;
+      void main() {
+        vec2 q = gl_PointCoord * 2.0 - 1.0;
+        float a = atan(q.y, q.x) + vRot;
+        // 塊は角ばった不ぞろいな形、砂煙は縁がとけた丸
+        float r = length(q) * (1.0 + vHard * 0.28 * (sin(a * 3.0) + 0.6 * sin(a * 5.0 + 1.0)));
+        float m = mix(pow(max(0.0, 1.0 - r), 1.4), 1.0 - smoothstep(0.62, 0.8, r), vHard);
+        float al = vC.a * m;
+        if (al < 0.01) discard;
+        gl_FragColor = vec4(vC.rgb * (1.0 - vHard * 0.45 * smoothstep(-0.5, 0.7, q.y)), al);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const group = new THREE.Points(geo, mat);
+  group.frustumCulled = false;
+  group.visible = false;
   const parts = [];
   let seed = 12345;
   const rnd = () => { seed = (seed * 1664525 + 1013904223) | 0; return ((seed >>> 8) & 0xffffff) / 0x1000000; };
   for (let i = 0; i < N; i++) {
-    const puff = dirt && i % 4 === 0;   // 砂煙
-    const mat = new THREE.SpriteMaterial({ map: clodTexture(), color: puff ? 0xc9b08a : cols[i % cols.length], transparent: true, opacity: 0, depthWrite: false });
-    const sp = new THREE.Sprite(mat);
-    sp.visible = false;
-    group.add(sp);
-    parts.push({ sp, puff, life: 0, age: 1, v: new THREE.Vector3(), s: 0.1 });
+    const puff = dirt && i % 4 === 0 && wet < 0.2;   // 砂煙（乾いた砂だけ）
+    const c = puff ? puffCol : cols[i % cols.length];
+    col.set([c.r, c.g, c.b, 0], i * 4);
+    parts.push({ on: false, puff, life: 0, age: 1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, s: 0.1 });
   }
   let next = 0;
-  const fwd = new THREE.Vector3(), side = new THREE.Vector3(), pos = new THREE.Vector3();
   const acc = new Map();
   return {
     group,
     /**
-     * horses：{ group, id, v }。カメラの近くの馬だけ渡す。dt はレースの時間の進み。
+     * horses：{ group, id, v }。カメラの近くの馬だけ渡す。dt はレースの時間の進み。px は画面の縦の半分の画素数（点の大きさに要る）。
      */
-    update(dt, horses) {
+    update(dt, horses, px = 500) {
+      mat.uniforms.uPx.value = px;
       if (dt > 0) {
         for (const h of horses) {
-          // 1 秒に 28 個（速いほど多い）。端数は持ち越す
+          // 1 秒に 36 個まで（速いほど多い）。端数は持ち越す
           const want = (acc.get(h.id) ?? 0) + dt * 36 * Math.min(1, Math.max(0, (h.v - 6) / 10));
           let k = Math.floor(want);
           acc.set(h.id, want - k);
           const yaw = h.group.rotation.y;
-          fwd.set(Math.sin(yaw), 0, Math.cos(yaw));
-          side.set(fwd.z, 0, -fwd.x);
+          const fx = Math.sin(yaw), fz = Math.cos(yaw);   // 前。横は (fz, -fx)
+          const o = h.group.position;
           while (k-- > 0) {
             const p = parts[next];
             next = (next + 1) % N;
-            const lr = rnd() < 0.5 ? -1 : 1;
+            const lr = (rnd() < 0.5 ? -1 : 1) * 0.18;
             // 後脚の蹄のあたり（馬の組の原点は胴の真下の地面）
-            pos.copy(h.group.position).addScaledVector(fwd, -0.7 - rnd() * 0.3).addScaledVector(side, lr * 0.18);
-            p.sp.position.copy(pos).setY(pos.y + 0.08);
-            const back = 1.5 + rnd() * 2.5;
-            p.v.copy(fwd).multiplyScalar(-back + h.v * 0.15).addScaledVector(side, (rnd() - 0.5) * 1.6);
-            p.v.y = p.puff ? 0.5 + rnd() * 0.6 : 1.8 + rnd() * 2.6;
+            const b = -0.7 - rnd() * 0.3;
+            p.x = o.x + fx * b + fz * lr; p.y = o.y + 0.08; p.z = o.z + fz * b - fx * lr;
+            const back = h.v * 0.15 - (1.5 + rnd() * 2.5), sd = (rnd() - 0.5) * 1.6;
+            p.vx = fx * back + fz * sd; p.vz = fz * back - fx * sd;
+            p.vy = p.puff ? 0.5 + rnd() * 0.6 : 1.8 + rnd() * 2.6;
             p.life = p.puff ? 0.9 + rnd() * 0.5 : 0.45 + rnd() * 0.3;
-            p.s = p.puff ? 0.5 + rnd() * 0.4 : 0.1 + rnd() * 0.12;
+            p.s = p.puff ? 0.5 + rnd() * 0.4 : 0.07 + rnd() * rnd() * 0.13;
             p.age = 0;
-            p.sp.visible = true;
+            p.on = true;
           }
         }
       }
-      for (const p of parts) {
-        if (!p.sp.visible) continue;
+      let any = false;
+      for (let i = 0; i < N; i++) {
+        const p = parts[i];
+        if (!p.on) { size[i] = 0; continue; }
         p.age += dt;
-        if (p.age >= p.life) { p.sp.visible = false; p.sp.material.opacity = 0; continue; }
-        if (!p.puff) p.v.y -= 9.8 * dt;
-        p.sp.position.addScaledVector(p.v, dt);
+        if (p.age >= p.life) { p.on = false; size[i] = 0; continue; }
+        any = true;
+        if (!p.puff) p.vy -= 9.8 * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
         const k = p.age / p.life;
-        const s = p.puff ? p.s * (1 + k * 1.8) : p.s;
-        p.sp.scale.set(s, s, 1);
-        p.sp.material.opacity = p.puff ? 0.32 * (1 - k) : (k < 0.8 ? 1 : (1 - k) * 5);
+        pos[i * 3] = p.x; pos[i * 3 + 1] = p.y; pos[i * 3 + 2] = p.z;
+        size[i] = p.puff ? p.s * (1 + k * 1.8) : p.s;
+        col[i * 4 + 3] = p.puff ? 0.32 * (1 - k) : (k < 0.8 ? 1 : (1 - k) * 5);
       }
+      group.visible = any;
+      if (any) for (const n of ['position', 'aCol', 'aSize']) geo.attributes[n].needsUpdate = true;
     },
-    clear() { for (const p of parts) { p.sp.visible = false; p.age = p.life; } },
-    dispose() { for (const p of parts) p.sp.material.dispose(); },
+    clear() { for (const p of parts) p.on = false; group.visible = false; },
+    dispose() { geo.dispose(); mat.dispose(); },
   };
 }
 
-let detailTex = null;
-/**
- * 走路の細かな質感（芝の葉・砂の粒）。頂点色の刈り込みの縞に掛ける（明るさ 0.8〜1.0、平均 0.95 にして全体を暗く沈めない。
- * 色空間は付けない：sRGB として読むと 242 が線形の 0.89 になり、走路が 1 割暗く沈んだ）。
- * 1 色の面だと、寄ったカメラで地面の流れが見えず疾走感が出なかった。
- */
-export function trackDetailTexture(dirt) {
-  const key = dirt ? 'd' : 't';
-  detailTex ??= {};
-  if (detailTex[key]) return detailTex[key];
-  const S = 256;
-  const c = document.createElement('canvas');
-  c.width = c.height = S;
-  const g = c.getContext('2d');
-  g.fillStyle = 'rgb(242,242,242)';
-  g.fillRect(0, 0, S, S);
-  let seed = dirt ? 991 : 337;
+/** 雨。カメラの周りの箱の中を落ちる細い筋（頂点シェーダで回り込ませるので、毎コマの計算は時刻を渡すだけ）。 */
+export function makeRain(amount = 1) {
+  const N = Math.round(2600 * amount);
+  let seed = 4242;
   const rnd = () => { seed = (seed * 1664525 + 1013904223) | 0; return ((seed >>> 8) & 0xffffff) / 0x1000000; };
-  // 大きなむら（踏まれて色の変わった所）。細かい粒だけだと遠くでミップマップに均されて 1 色に戻った
-  for (let i = 0; i < 26; i++) {
-    const x = rnd() * S, y = rnd() * S, r = 18 + rnd() * 34;
-    const gr = g.createRadialGradient(x, y, 0, x, y, r);
-    const v = rnd() < 0.5 ? 200 : 255;
-    gr.addColorStop(0, `rgba(${v},${v},${v},0.55)`);
-    gr.addColorStop(1, `rgba(${v},${v},${v},0)`);
-    g.fillStyle = gr;
-    for (const dx of [-S, 0, S]) for (const dy of [-S, 0, S]) { g.save(); g.translate(dx, dy); g.fillRect(x - r, y - r, r * 2, r * 2); g.restore(); }
+  const pos = new Float32Array(N * 2 * 3), end = new Float32Array(N * 2);
+  for (let i = 0; i < N; i++) {
+    const a = [rnd() * 40, rnd() * 16, rnd() * 40];
+    pos.set(a, i * 6); pos.set(a, i * 6 + 3);
+    end[i * 2 + 1] = 1;
   }
-  if (dirt) {
-    // 砂の粒と、蹄の跡のくぼみ
-    for (let i = 0; i < 2600; i++) {
-      const v = 185 + Math.floor(rnd() * 70);
-      g.fillStyle = `rgb(${v},${v},${v})`;
-      g.fillRect(rnd() * S, rnd() * S, 1 + rnd() * 2.5, 1 + rnd() * 2.5);
-    }
-    for (let i = 0; i < 70; i++) {
-      const x = rnd() * S, y = rnd() * S;
-      g.fillStyle = 'rgba(150,150,150,0.55)';
-      g.beginPath(); g.ellipse(x, y, 3 + rnd() * 3, 5 + rnd() * 3, 0, 0, Math.PI * 2); g.fill();
-    }
-  } else {
-    // 芝の葉：進行方向（v）に沿った線。速く流れると筋に見えて、走っている向きが読める
-    for (let i = 0; i < 2600; i++) {
-      const v = 175 + Math.floor(rnd() * 80);
-      g.strokeStyle = `rgb(${v},${v},${v})`;
-      g.lineWidth = 1 + rnd() * 1.5;
-      const x = rnd() * S, y = rnd() * S, l = 6 + rnd() * 12;
-      g.beginPath(); g.moveTo(x, y); g.lineTo(x + (rnd() - 0.5) * 3, y + l); g.stroke();
-    }
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.anisotropy = 8;
-  detailTex[key] = t;
-  return t;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('aEnd', new THREE.BufferAttribute(end, 1));
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, uniforms: { uT: { value: 0 } },
+    vertexShader: `
+      attribute float aEnd; uniform float uT; varying float vA;
+      void main() {
+        vec3 box = vec3(40.0, 16.0, 40.0);
+        vec3 p = position + vec3(1.2, -11.0, 0.7) * uT;
+        p = mod(p - cameraPosition, box) - box * 0.5;
+        float d = length(p);
+        vA = (1.0 - smoothstep(9.0, 19.0, d)) * smoothstep(0.8, 2.4, d) * (1.0 - aEnd * 0.8);
+        p += aEnd * vec3(-0.05, 0.46, -0.03);
+        gl_Position = projectionMatrix * viewMatrix * vec4(p + cameraPosition, 1.0);
+      }`,
+    fragmentShader: 'varying float vA; void main(){ gl_FragColor = vec4(vec3(0.82, 0.87, 0.92), vA * 0.34); }',
+  });
+  const mesh = new THREE.LineSegments(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 15;
+  return { mesh, update(t) { mat.uniforms.uT.value = t; } };
 }

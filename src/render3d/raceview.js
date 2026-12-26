@@ -5,11 +5,13 @@
 // 逆に言うと、ここで「馬を追い越させる」ようなことはできない（それが正しい）。
 
 import * as THREE from '../../vendor/three/three.module.min.js';
-import { buildTrackMesh, trackPoint, buildGate } from './track.js';
+import { buildTrackMesh, trackPoint, buildGate, softShade } from './track.js';
 import { createDirector, createTvDirector, trackingFrame, trackShot } from './broadcast.js';
-import { makeHorse, makeShadowPatch, FRAME_COLORS } from './horse3d.js';
+import { makeHorse, FRAME_COLORS } from './horse3d.js';
+import { batchHorse } from './horsebatch.js';
+import { setupRenderer, makeAutoRes, makeSkyDome, skyEnvironment, makeEnvUniforms, isHandheld } from './look.js';
 import { makeWind } from './wind.js';
-import { makeSpeedLines, makeKickup } from './speedfx.js';
+import { makeSpeedLines, makeKickup, makeRain } from './speedfx.js';
 import { createFx3d, SKILL_FX } from './skillfx.js';
 import { buildTrack, posToWorld, elevationAt, curvatureAt, trackBounds } from '../sim/course.js';
 import { sampleLog, logDuration } from '../sim/race.js';
@@ -33,35 +35,22 @@ const RUN_OUT = 14;      // 最後の馬がゴールしてから再生を続け�
 const CANTER = 7.5;      // ゴールの後に落ち着く駈歩の速さ（m/s）。止めずに走り抜けさせる
 const EASE = 4.5;        // 駈歩へ落ちるまでの時定数（秒）
 
-/** 冬の午後（有馬記念は 12 月の 15 時台）：空の低いところが橙に焼け、日差しは黄色く低い。 */
-const DUSK = { top: 0x42669f, bottom: 0xf5bd85, sun: 0.9, fog: 0xe6b88f, sunColor: 0xffcc94, hemiTop: 0xffe2c4, hemiBottom: 0x5a4a2c };
-
+/**
+ * 天気ごとの空と光。sun は日差し、hemi は空からの回り込む光（曇るほど日差しが弱く、陰が明るい）。
+ * cover は雲の量、glow は太陽の光芒。
+ */
 const SKY = {
-  晴: { top: 0x4a8fd8, bottom: 0xbfdcf2, sun: 1.0, fog: 0xc8dcee },
-  曇: { top: 0x8e9aa6, bottom: 0xc6ccd2, sun: 0.55, fog: 0xc2c8ce },
-  小雨: { top: 0x6e7a86, bottom: 0xa8b0b8, sun: 0.4, fog: 0xa8b0b8 },
-  雨: { top: 0x55606c, bottom: 0x8a929c, sun: 0.3, fog: 0x8a929c },
-  雪: { top: 0x9aa4ae, bottom: 0xd8dde2, sun: 0.45, fog: 0xd8dde2 },
+  晴: { top: 0x2a6cc4, mid: 0x7fb4e6, bottom: 0xd3e6f3, sun: 1.08, hemi: 0.74, fog: 0xc6d9e6, cover: 0.52, glow: 1 },
+  曇: { top: 0x87939f, mid: 0xa7b1ba, bottom: 0xc9cfd4, sun: 0.34, hemi: 1.0, fog: 0xc0c7cc, cover: 0.86, glow: 0.12, cloud: 0xdfe4e8, cloudShade: 0x8d98a3 },
+  小雨: { top: 0x6f7a85, mid: 0x8f99a3, bottom: 0xaeb6bd, sun: 0.2, hemi: 0.95, fog: 0xa6aeb6, cover: 0.95, glow: 0, cloud: 0xb9c0c6, cloudShade: 0x737d87, rain: 0.45 },
+  雨: { top: 0x57626d, mid: 0x747f8a, bottom: 0x949da6, sun: 0.12, hemi: 0.86, fog: 0x8b949d, cover: 1, glow: 0, cloud: 0x9aa3ab, cloudShade: 0x5d6771, rain: 1 },
+  雪: { top: 0x98a3ae, mid: 0xb9c1c8, bottom: 0xdadfe3, sun: 0.3, hemi: 1.05, fog: 0xd2d8dd, cover: 0.95, glow: 0.05, cloud: 0xe6eaed, cloudShade: 0xa4adb6 },
 };
-
-/** 空。板ではなく内向きの球に頂点色のグラデーションを付ける。 */
-function makeSky(weather, dusk = false) {
-  const s = dusk ? DUSK : SKY[weather] ?? SKY['晴'];
-  const geo = new THREE.SphereGeometry(4000, 24, 16);
-  const top = new THREE.Color(s.top);
-  const bot = new THREE.Color(s.bottom);
-  const pos = geo.attributes.position;
-  const col = new Float32Array(pos.count * 3);
-  for (let i = 0; i < pos.count; i++) {
-    const y = pos.getY(i) / 4000;
-    const c = bot.clone().lerp(top, clamp((y + 0.1) / 0.7, 0, 1));
-    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  return new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
-    vertexColors: true, side: THREE.BackSide, depthWrite: false,
-  }));
-}
+/** 冬の午後（有馬記念は 12 月の 15 時台）：空の低いところが橙に焼け、日差しは黄色く低い。 */
+const DUSK = {
+  top: 0x35588f, mid: 0xa9a3b0, bottom: 0xf4b77c, sun: 1.5, hemi: 0.95, fog: 0xdcae88, cover: 0.5, glow: 1.5,
+  sunColor: 0xffd0a0, hemiTop: 0xf3d3bd, hemiBottom: 0x6a5836, cloud: 0xffd9b4, cloudShade: 0x8b7f92, hillColor: 0x6d6478,
+};
 
 const MARK_OWN = 0xff8a1e;      // 自分の馬
 const MARK_FOCUS = 0xffe14a;    // いま追っている馬
@@ -116,31 +105,55 @@ export function createRaceView(canvas, race, opts = {}) {
   const duration = logDuration(log) + RUN_OUT;
 
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
-  renderer.setClearColor(0x9ec6e6);
+  setupRenderer(renderer);
+  const autoRes = makeAutoRes(renderer, { max: 2, onFloor: () => { shadowEvery = 3; } });
+  let shadowEvery = 1, frameNo = 0;   // 影の布を描き直す間隔（コマ）。いちばん重い端末では 3 コマに 1 回
+  const handheld = isHandheld();
 
   const scene = new THREE.Scene();
   const sky = dusk ? DUSK : SKY[race.weather] ?? SKY['晴'];
-  scene.fog = new THREE.Fog(sky.fog, 320, 2200);
-  scene.add(makeSky(race.weather, dusk));
+  scene.fog = new THREE.Fog(sky.fog, 260, 2400);
+  renderer.setClearColor(sky.fog);
 
-  // three.js r155 以降は光源の強さが物理量になり、拡散反射が 1/π される。
-  // 旧来の感覚で 1.0 を入れると全体が 3 分の 1 の明るさになる。
-  scene.add(new THREE.HemisphereLight(dusk ? DUSK.hemiTop : 0xdcecff, dusk ? DUSK.hemiBottom : 0x3a5c2c, (0.85 + sky.sun * 0.35) * Math.PI * (dusk ? 1.25 : 1)));
-  // 冬の低い日は面に浅く当たるので、昼と同じ強さでは走路の芝が黒く沈んだ。強めに当てる
-  const sun = new THREE.DirectionalLight(dusk ? DUSK.sunColor : 0xfff3df, (0.35 + sky.sun * 0.55) * Math.PI * (dusk ? 1.5 : 1));
-  sun.position.set(-320, 420, 260);
+  // 日差しの向き（地面から太陽へ）
+  const sunDir = new THREE.Vector3(-320, 420, 260).normalize();
   if (dusk) {
     // 冬の低い日。スタンドの側から当てるとスタンドの影がホームの直線を覆うので、直線に沿う向き（少しスタンド寄り）から（Godot 版で踏んだ）
     const a = posToWorld(track, track.lap - 60, 0), b = posToWorld(track, track.lap - 60, 1);
     const ox = b.x - a.x, oz = b.z - a.z;
     const fx = Math.cos(a.heading), fz = Math.sin(a.heading);
-    const dx = -ox * 0.32 + fx * 0.9, dz = -oz * 0.32 + fz * 0.9, dy = -0.3;
-    sun.position.set(-dx * 600, -dy * 600, -dz * 600);
+    sunDir.set(ox * 0.32 - fx * 0.9, 0.34, oz * 0.32 - fz * 0.9).normalize();
   }
-  scene.add(sun);
+  const sunColor = new THREE.Color(sky.sunColor ?? 0xfff0d9);
+  const dome = makeSkyDome({ ...sky, sunDir, sunColor: sunColor.getHex(), seed: (race.distance % 97) / 97 });
+  scene.add(dome);
+  // 地面・木のシェーダが見る太陽と空の色
+  const env = makeEnvUniforms();
+  env.uSunDir.value.copy(sunDir);
+  env.uSkyCol.value.set(sky.mid);
+  env.uSunCol.value.copy(sunColor).multiplyScalar(sky.sun);
+  // 空と芝を映す反射の布。毛の艶・ヘルメット・ガラスに効く（拡散の光は半球光が受け持つので弱めに）
+  const envRT = skyEnvironment(renderer, dome, race.surface === 'ダート' ? 0x7d6444 : 0x3f6b28);
+  if (envRT) { scene.environment = envRT.texture; scene.environmentIntensity = 0.55; }
 
-  scene.add(buildTrackMesh(track, { rng: seededRandom(race.distance + track.lap), winter }));
+  // three.js r155 以降は光源の強さが物理量になり、拡散反射が 1/π される。
+  // 旧来の感覚で 1.0 を入れると全体が 3 分の 1 の明るさになる。
+  scene.add(new THREE.HemisphereLight(sky.hemiTop ?? (sky.rain ? 0xe6ecee : 0xcfe2f7), sky.hemiBottom ?? 0x56683a, sky.hemi * Math.PI));
+  const sun = new THREE.DirectionalLight(sunColor, sky.sun * 1.0 * Math.PI);
+  scene.add(sun, sun.target);
+  // 影の布は馬群の周りだけに張って、カメラと一緒に動かす（updateShadow）。コース全体に張ると 1 画素が 1m を超えて形にならない
+  const shadowOn = sky.sun > 0.15;
+  sun.castShadow = shadowOn;
+  if (shadowOn) {
+    sun.shadow.mapSize.setScalar(handheld ? 1024 : 2048);
+    sun.shadow.camera.near = 1; sun.shadow.camera.far = 160;
+    sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.025;
+    sun.shadow.radius = sky.sun > 0.6 ? 1.6 : 4;
+    sun.shadow.intensity = Math.min(1, 0.55 + sky.sun * 0.45);
+  }
+
+  const clock = { value: 0 };   // 観客の揺れ・雲の時計（レースの時間）
+  scene.add(buildTrackMesh(track, { rng: seededRandom(race.distance + track.lap), winter, env, ground: race.ground, time: clock }));
   // 発馬機（ゲート）を発走位置に置く。前の扉は開いた形（馬は走り抜ける）
   const gate = buildGate(track, track.start, log.n, { gateW: GATE_W, railGap: RAIL_GAP });
   scene.add(gate);
@@ -171,12 +184,20 @@ export function createRaceView(canvas, race, opts = {}) {
       marks: look.marks ?? null,
       gear: look.gear ?? null,
     });
-    const shadow = makeShadowPatch();
-    scene.add(h.group, shadow);
+    scene.add(h.group);
+    // 60 個の部品を布ごとの数個にまとめる（horsebatch.js）。関節の動きは h.update がそのまま受け持つ
+    const batch = batchHorse(h, { castShadow: shadowOn });
     const marker = makeMarker();
     h.group.add(marker.group);
-    horses.push({ ...h, shadow, marker, index: i, id: log.ids[i], name: log.names[i], gate: log.gates[i] });
+    horses.push({ ...h, batch, marker, index: i, id: log.ids[i], name: log.names[i], gate: log.gates[i] });
   }
+  // 足もとの陰（全頭を 1 回で描く）。影の布が届かない遠くの馬も地面に着いて見え、近くでは腹の下の暗がりになる
+  const shade = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 20).rotateX(-Math.PI / 2), softShade(shadowOn ? 0.5 : 0.62), log.n);
+  shade.frustumCulled = false;
+  shade.renderOrder = 1;
+  scene.add(shade);
+  const rain = sky.rain ? makeRain(sky.rain * (handheld ? 0.6 : 1)) : null;
+  if (rain) scene.add(rain.mesh);
   /** マークする馬（自分の馬）。 */
   let marks = new Set(opts.marks ?? []);
 
@@ -200,14 +221,16 @@ export function createRaceView(canvas, race, opts = {}) {
   const FS_DUR = 3.4, FS_SLOW = 0.45;
   // 疾走感：集中線（画面の縁）と蹴り上げ（カメラの近くの馬の後脚から）。見た目だけ
   const speedLines = makeSpeedLines();
-  const kick = makeKickup(race.surface === 'ダート');
+  const kick = makeKickup(race.surface === 'ダート', { 稍重: 0.3, 重: 0.65, 不良: 1 }[race.ground] ?? 0);
   scene.add(kick.group);
+  let viewH = 760;
   let lineI = 0, realLast = performance.now(), realT = 0, kickT = 0;
 
   function resize() {
     const w = canvas.clientWidth || canvas.width;
     const h = canvas.clientHeight || canvas.height;
     if (w === 0 || h === 0) return;
+    viewH = h;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
@@ -253,12 +276,13 @@ export function createRaceView(canvas, race, opts = {}) {
   let snapCam = true;
   const tvDir = createTvDirector(track, race);
 
+  const shM = new THREE.Matrix4(), shQ = new THREE.Quaternion(), shS = new THREE.Vector3(0.72, 1, 1.55), shP = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
   function placeHorses(st) {
     // 騎手視点のときは、自分が乗っている騎手を消す。
     // そうしないとヘルメットで画面の 4 分の 1 が埋まる。
     const hideRider = mode === 'jockey' ? (focusId ?? st.lead.id) : null;
     for (const h of horses) {
-      if (h.rider) h.rider.visible = h.id !== hideRider;
+      h.batch.showRider(h.id !== hideRider);
       const x = st.snap[h.index];
       const s = x.s;
       const p = track.start + s;
@@ -273,9 +297,45 @@ export function createRaceView(canvas, race, opts = {}) {
       // コーナーでは内に傾ける。曲率と速度から遠心力ぶん。
       const bank = curvature * x.v * x.v * 0.0045 * (track.dir > 0 ? 1 : -1);
       h.update(s, x.v, bank);
-      h.shadow.position.set(point.x, point.y + 0.02, point.z);
-      h.shadow.rotation.y = yawForZForward(heading);  // 影の楕円も体の向きに合わせる
+      // 足もとの陰の楕円も体の向きに合わせる
+      shade.setMatrixAt(h.index, shM.compose(shP.set(point.x, point.y + 0.02, point.z), shQ.setFromAxisAngle(UP, h.group.rotation.y), shS));
     }
+    shade.instanceMatrix.needsUpdate = true;
+  }
+
+  // 影の布：カメラに写っている馬のうち、近い馬の周り 12〜42m 四方に張る。大きさは段で変え、位置は布の 1 画素の刻みにそろえる
+  // （滑らかに動かすと、止まった物の影の縁がちらつく）
+  const shC = new THREE.Vector3(), shR = new THREE.Vector3(), shU = new THREE.Vector3(), shT = new THREE.Vector3();
+  function updateDetail() {
+    const t = Math.tan((camera.fov * Math.PI) / 360);
+    // 画面の縦の半分に 6.5m より広く写るなら、目や革紐は 2 画素に満たない
+    for (const h of horses) h.batch.setNear(camera.position.distanceTo(h.group.position) * t < 6.5);
+  }
+  function updateShadow() {
+    if (!shadowOn) return;
+    if (shadowEvery > 1 && playing && frameNo++ % shadowEvery) { sun.shadow.autoUpdate = false; return; }
+    let near = Infinity;
+    for (const h of horses) if (inView(h)) near = Math.min(near, camera.position.distanceTo(h.group.position));
+    if (near === Infinity) { sun.shadow.autoUpdate = false; return; }
+    sun.shadow.autoUpdate = true;
+    let n = 0;
+    shC.set(0, 0, 0);
+    const reach = near + Math.max(16, near * 0.6);
+    for (const h of horses) if (camera.position.distanceTo(h.group.position) < reach && inView(h)) { shC.add(h.group.position); n++; }
+    shC.divideScalar(n);
+    let r = 0;
+    for (const h of horses) if (camera.position.distanceTo(h.group.position) < reach && inView(h)) r = Math.max(r, shC.distanceTo(h.group.position));
+    const half = Math.min(42, Math.max(12, Math.ceil((r + 5) / 6) * 6));
+    const sc = sun.shadow.camera;
+    if (sc.right !== half) { sc.left = sc.bottom = -half; sc.right = sc.top = half; sc.updateProjectionMatrix(); }
+    const px = (half * 2) / sun.shadow.mapSize.x;
+    shR.crossVectors(UP, sunDir).normalize();
+    shU.crossVectors(sunDir, shR);
+    const u = Math.round(shC.dot(shR) / px) * px, v = Math.round(shC.dot(shU) / px) * px, w = shC.dot(sunDir);
+    shT.copy(shR).multiplyScalar(u).addScaledVector(shU, v).addScaledVector(sunDir, w);
+    sun.target.position.copy(shT);
+    sun.position.copy(shT).addScaledVector(sunDir, 80);
+    sun.target.updateMatrixWorld();
   }
 
   let tvFov = null;
@@ -506,8 +566,13 @@ export function createRaceView(canvas, race, opts = {}) {
         if (Array.isArray(m)) m.forEach((x) => x.dispose());
         else if (m) m.dispose();
       });
+      for (const h of horses) h.batch.dispose();
+      kick.dispose();
       speedLines.dispose();
+      envRT?.dispose();
       renderer.dispose();
+      // dispose だけでは WebGL のコンテキストが残る。16 回観戦するとブラウザが古いもの（＝放牧地）から捨て、ホームの背景が真っ黒になった
+      renderer.forceContextLoss();
     },
   };
 
@@ -533,7 +598,7 @@ export function createRaceView(canvas, race, opts = {}) {
   // 以前はマーク・騎手・一枚絵のカメラだけだった。中継の追いのカットも寄るようになった（落とし穴 108）ので、カメラごとではなく
   // 写り方（カメラから馬までの距離 × tan(画角/2)＝画面の縦の半分に写る幅）で決める。9m 未満なら馬が画面の 1 割より大きく写る。
   // 馬が小さく写るカメラでは出さない（筋が画面に散らばるだけ）。マークのカメラは 15m ほど離れるので一枚絵より太くする。
-  const winds = [makeWind({ count: 30, seed: 11, width: 2.2, opacity: 0.6 }), makeWind({ count: 24, seed: 23, width: 2.2, opacity: 0.5 })];
+  const winds = [makeWind({ count: 30, seed: 11, width: 1.9, opacity: 0.4 }), makeWind({ count: 24, seed: 23, width: 1.9, opacity: 0.34 })];
   for (const w of winds) scene.add(w.group);
   let windT = 0;
   const ndc = new THREE.Vector3();
@@ -568,7 +633,7 @@ export function createRaceView(canvas, race, opts = {}) {
     const kdt = Math.max(0, Math.min(0.1, time - kickT));
     kickT = time;
     const kh = mode === 'aerial' || mode === 'photo' ? [] : closeHorses(16, 6);
-    kick.update(kdt, kh.map((h) => ({ group: h.group, id: h.id, v: st.snap[h.index].v })));
+    kick.update(kdt, kh.map((h) => ({ group: h.group, id: h.id, v: st.snap[h.index].v })), (viewH / 2) * autoRes.ratio);
   }
 
   /** 集中線の濃さ：フォーカスの間と、最後の直線（先頭が残り 420m から）。実時間でなめらかに寄せる */
@@ -605,7 +670,7 @@ export function createRaceView(canvas, race, opts = {}) {
     const h = horses.find((x) => x.id === id);
     if (!h) return;
     // 固有スキルのエフェクト（skillfx.js）。輪と光の柱もその色にし、粒が舞い終えるまで少し長く光らせる
-    const fx3 = fx ? createFx3d(fx, id * 977 + Math.round(performance.now()), { source: h.group, rider: h.rider }) : null;
+    const fx3 = fx ? h.batch.withParts(() => createFx3d(fx, id * 977 + Math.round(performance.now()), { source: h.group, rider: h.rider })) : null;
     if (fx3) color = new THREE.Color(SKILL_FX[fx].color).getHex();
     const mk = (geo, opts = {}) => new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
       color, transparent: true, opacity: 0, depthTest: false, depthWrite: false,
@@ -695,6 +760,12 @@ export function createRaceView(canvas, race, opts = {}) {
     realLast = now;
     if (playing) realT += rdt;
     updateLines(st, rdt);
+    updateDetail();
+    updateShadow();
+    clock.value = time;
+    dome.userData.uniforms.uT.value = time;
+    dome.position.copy(camera.position);
+    if (rain) rain.update(time);
     renderer.render(scene, camera);
     speedLines.render(renderer, realT, lineI, camera.aspect);
     if (api.onFrame) {
@@ -718,6 +789,7 @@ export function createRaceView(canvas, race, opts = {}) {
     const now = performance.now();
     let dt = (now - last) / 1000;
     last = now;
+    autoRes.frame(dt);
     if (dt > 0.25) dt = 0.25;        // タブを離れたあとに飛ばさない
     // ゴール前のスロー（自動のカメラのゴール前のカット、ほかのカメラの残り 60m）はやめた。スローは固有スキルのフォーカスだけ
     let slow = autoSlow;

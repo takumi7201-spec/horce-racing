@@ -212,6 +212,24 @@ export function simulateRace(spec, rng, opts = {}) {
   const frontRunners = runners.filter((r) => r.wantStyle < 0.26).length;
 
   const dist = spec.distance;
+  // 1 コマごとに変わらない値は先に出しておく（狙いの隊列は pow を含み、毎コマ・全馬ぶん計算すると計算時間の 1 割を占めた）。
+  for (const r of runners) {
+    r.wantGap = targetGap(r.wantStyle, dist, n);
+    r.cruise = cruiseRatio(r, dist, frontRunners);
+  }
+  // 進路の判定は 1 コマに頭数の 2 乗だけ回る。位置と横位置を倍精度の並びに写しておき、馬のオブジェクトを引かずに済ませる
+  // （値は同じ倍精度なので、結果は 1 ビットも変わらない）。ゴールした馬は「どこにも居ない」位置（NaN）にして比較から落とす。
+  const posS = new Float64Array(n), posOff = new Float64Array(n);
+  for (let i = 0; i < n; i++) { posS[i] = runners[i].s; posOff[i] = runners[i].off; }
+  const NEAR = BODY_LEN * 1.6, SIDE = BODY_W * 0.9;
+  /** i 番の馬の横（off）に、前後 1.6 馬身以内の馬が居るか。 */
+  const occupied = (i, off) => {
+    const s = posS[i];
+    for (let j = 0; j < n; j++) {
+      if (j !== i && Math.abs(posS[j] - s) <= NEAR && Math.abs(posOff[j] - off) < SIDE) return true;
+    }
+    return false;
+  };
   const maxTicks = Math.ceil((dist / 8) / TICK) + 600;
   const frames = record ? Math.ceil(maxTicks / 2) + 2 : 0;
   const logPos = record ? new Float32Array(frames * n) : null;
@@ -221,6 +239,7 @@ export function simulateRace(spec, rng, opts = {}) {
 
   const checkpoints = cornerCheckpoints(track, dist);
   const passing = runners.map(() => []);
+  let cpNext = 0;
   const LAST3F = 600;
 
   let t = 0;
@@ -305,9 +324,9 @@ export function simulateRace(spec, rng, opts = {}) {
         // スタート直後の位置取り争い。前を取りたい馬は踏む。
         vDes = vCap * lerp(1.0, 0.87, r.wantStyle);
       } else {
-        const want = targetGap(r.wantStyle, dist, n);
+        const want = r.wantGap;
         const gap = leadS - r.s;
-        const cruise = cruiseRatio(r, dist, frontRunners);
+        const cruise = r.cruise;
         if (leadS <= r.s) {
           vDes = vCap * cruise; // 自分が先頭。ペースは自分で決める
           // 逃げではない馬（先行・差し…）が速さで先頭に出てしまったら、すぐ後ろの前へ行きたい馬（自分より逃げ寄り）に
@@ -319,7 +338,7 @@ export function simulateRace(spec, rng, opts = {}) {
               if (!ref || o.s > ref.s) ref = o;
             }
             if (ref) {
-              const rel = Math.max(2, want - targetGap(ref.wantStyle, dist, n));
+              const rel = Math.max(2, want - ref.wantGap);
               vDes = clamp(ref.v + (ref.s - r.s - rel) * 0.55, vCap * 0.70, vCap * cruise);
             }
           }
@@ -341,16 +360,6 @@ export function simulateRace(spec, rng, opts = {}) {
       // 前が詰まったら空いている側へ逃げる。両側が埋まっていれば前の馬に合わせて待つ。
       // 「詰まったら必ず外へ」にすると、16 頭が走路いっぱいに広がったまま
       // 渋滞して全馬が止まる（実際にそうなって 1600m が 4 分かかった）。
-      const occupied = (off) => {
-        for (let j = 0; j < n; j++) {
-          if (j === i) continue;
-          const o = runners[j];
-          if (o.finishT < Infinity) continue;
-          if (Math.abs(o.s - r.s) > BODY_LEN * 1.6) continue;
-          if (Math.abs(o.off - off) < BODY_W * 0.9) return true;
-        }
-        return false;
-      };
       // ゲートを出て最初の数完歩は馬群が横一線で、「前が詰まる」という状態が無い。
       // ここに通常の進路判定を当てると、わずかに前に出た馬の速度に後ろが
       // 連鎖的に引きずられ、最後方の馬が 25 秒もゲート前に残る。
@@ -359,25 +368,21 @@ export function simulateRace(spec, rng, opts = {}) {
       let blocker = null;
       let minGap = Infinity;
       if (!inBreak) {
+        const lo = BODY_LEN * 0.8, hi = PHYS.BLOCK_GAP + BODY_LEN, side = BODY_W * 0.8;
         for (let j = 0; j < n; j++) {
-          if (j === i) continue;
-          const o = runners[j];
-          if (o.finishT < Infinity) continue;
-          const d = o.s - r.s;
-          // 体半分ぶんしか前に居ない馬は「並んでいる」のであって壁ではない。
-          if (d < BODY_LEN * 0.8 || d > PHYS.BLOCK_GAP + BODY_LEN) continue;
-          if (Math.abs(o.off - r.off) > BODY_W * 0.8) continue;
-          if (d < minGap) { minGap = d; blocker = o; }
+          const d = posS[j] - r.s;
+          // 体半分ぶんしか前に居ない馬は「並んでいる」のであって壁ではない（自分も d = 0 でここで落ちる）。
+          if (d >= lo && d <= hi && d < minGap && Math.abs(posOff[j] - r.off) <= side) { minGap = d; blocker = runners[j]; }
         }
       }
       const shift = PHYS.LANE_SHIFT * TICK;
       if (blocker && vDes > blocker.v) {
         // 内を突く：最後の直線で前が詰まっても、進路を素早く切り替える
         const skill = (0.6 + r.eff.wit * 0.5 + r.jockey.skill * 0.5) * (r.uq === 'inside' && rem < 500 ? 2 : 1);
-        if (!occupied(r.off + BODY_W) && r.off + BODY_W <= maxOff) {
+        if (!occupied(i, r.off + BODY_W) && r.off + BODY_W <= maxOff) {
           r.off = Math.min(maxOff, r.off + shift * skill);
           if (k > 0) r.wideT += TICK;
-        } else if (r.off > BODY_W * 0.6 && !occupied(r.off - BODY_W)) {
+        } else if (r.off > BODY_W * 0.6 && !occupied(i, r.off - BODY_W)) {
           r.off = Math.max(0, r.off - shift * skill);
         }
         // 追突はしない。前の馬と同じ速度までしか出せない。
@@ -385,7 +390,7 @@ export function simulateRace(spec, rng, opts = {}) {
         // 「前の馬より必ず遅い」状態が固定され、馬群全体が止まる。
         vDes = Math.min(vDes, blocker.v);
         r.blockT += TICK;
-      } else if (r.off > 0 && !occupied(Math.max(0, r.off - BODY_W))) {
+      } else if (r.off > 0 && !occupied(i, Math.max(0, r.off - BODY_W))) {
         // 空いていれば内へ寄せる。内ラチ沿いがいちばん短い。
         r.off = Math.max(0, r.off - shift * 0.9);
       }
@@ -421,6 +426,7 @@ export function simulateRace(spec, rng, opts = {}) {
       r.s += ds / (1 + extra);
       r.p += ds;
       r.offSum += r.off; r.offN++;
+      posS[i] = r.s; posOff[i] = r.off;
 
       // 上がり 3F の計測開始。
       if (r.last3fStart < 0 && r.s >= dist - LAST3F) {
@@ -431,21 +437,23 @@ export function simulateRace(spec, rng, opts = {}) {
       if (r.s >= dist) {
         r.finishT = t + TICK - (r.s - dist) / Math.max(1, r.v);
         r.last3fTime = r.finishT - r.last3fStart;
+        posS[i] = NaN;
         order.push(r);
         finished++;
       }
     }
 
     // 通過順位。先頭がチェックポイントを過ぎた瞬間の並びを記録する。
-    for (const cp of checkpoints) {
-      if (cp.done) continue;
+    // 残りの大きい順に並んでいるので、まだの最初の 1 つに届いていなければその先も届いていない。
+    while (cpNext < checkpoints.length) {
+      const cp = checkpoints[cpNext];
       let lead = 0;
       for (const r of runners) if (r.s > lead) lead = r.s;
-      if (dist - lead <= cp.rem) {
-        runners.slice().sort((a, b) => b.s - a.s)
-          .forEach((r, idx) => passing[runners.indexOf(r)].push(idx + 1));
-        cp.done = true;
-      }
+      if (dist - lead > cp.rem) break;
+      runners.slice().sort((a, b) => b.s - a.s)
+        .forEach((r, idx) => passing[runners.indexOf(r)].push(idx + 1));
+      cp.done = true;
+      cpNext++;
     }
 
     // 走行ログ。0.2 秒ごと。

@@ -22,7 +22,6 @@ const hex = (n) => `#${n.toString(16).padStart(6, '0')}`;
 export function createRaceHud(view, race, opts = {}) {
   const mine = new Set(opts.mine ?? []);
   const bc = view.broadcast;
-  const byId = new Map(race.results.map((r) => [r.horseId, r]));
   const grade = race.grade && /^(G|J|OP|L)/.test(race.grade) ? race.grade.replace('Jpn', 'Jpn') : null;
 
   const plate = el('div.rh-plate', [
@@ -41,6 +40,8 @@ export function createRaceHud(view, race, opts = {}) {
   const result = el('div.rh-result');
   const node = el('div.rhud', [plate, clockBox, cap, strip, result]);
 
+  /** 変わったときだけ書く（同じ字でも書くと、そのたびに配置を計算し直す）。 */
+  const put = (n, text) => { if (n._t !== text) { n._t = text; n.textContent = text; } };
   let evI = 0;
   let capTimer = 0;
   let resultShown = false;
@@ -66,17 +67,24 @@ export function createRaceHud(view, race, opts = {}) {
     result.classList.add('on');
   }
 
-  function drawStrip(st) {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const W = strip.clientWidth, H = strip.clientHeight;
-    if (!W || !H) return;
-    if (strip.width !== Math.round(W * dpr)) { strip.width = Math.round(W * dpr); strip.height = Math.round(H * dpr); }
-    const g = strip.getContext('2d');
+  // 帯の動かない部分（線・目盛り・START・G）は別の canvas に 1 度だけ描いておき、毎回は写すだけにする
+  let still = null;
+  let stripAt = -1;
+  function stillStrip(W, H, dpr) {
+    const key = `${W}x${H}x${dpr}`;
+    // 字体が後から読み込まれたら描き直す
+    const ready = !document.fonts || document.fonts.status === 'loaded';
+    if (still?.key === key && still.ready === ready) return still.c;
+    const c = document.createElement('canvas');
+    c.width = strip.width; c.height = strip.height;
+    drawStill(c.getContext('2d'), W, H, dpr);
+    still = { key, ready, c };
+    return c;
+  }
+  function drawStill(g, W, H, dpr) {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, W, H);
     const dist = race.distance;
     const x0 = 62, x1 = W - 26, y = H / 2;
-    // 揃え（textAlign）は前のコマの値が残る（START が中央揃えで左へはみ出して切れた）。毎回決める
     g.textAlign = 'left';
     g.font = '900 11px "Corporate Logo", system-ui, sans-serif';
     g.fillStyle = '#d3e27f';
@@ -95,6 +103,18 @@ export function createRaceHud(view, race, opts = {}) {
     g.strokeStyle = '#f3a332'; g.lineWidth = 3;
     g.beginPath(); g.moveTo(x1, 5); g.lineTo(x1, H - 5); g.stroke();
     g.fillStyle = '#f3a332'; g.textAlign = 'left'; g.font = '900 12px "Corporate Logo", system-ui, sans-serif'; g.fillText('G', x1 + 5, y);
+  }
+  function drawStrip(st) {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = strip.clientWidth, H = strip.clientHeight;
+    if (!W || !H) return;
+    if (strip.width !== Math.round(W * dpr)) { strip.width = Math.round(W * dpr); strip.height = Math.round(H * dpr); }
+    const g = strip.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    g.drawImage(stillStrip(W, H, dpr), 0, 0, W, H);
+    const dist = race.distance;
+    const x0 = 62, x1 = W - 26, y = H / 2;
     // 後ろから描く（前の馬が上に重なる）。近い馬は上下の段に振り分ける
     const list = st.ranked.slice().sort((a, b) => a.s - b.s);
     let lastX = -99, lane = 0;
@@ -114,9 +134,9 @@ export function createRaceHud(view, race, opts = {}) {
 
   function frame(st) {
     const t = st.time;
-    clock.textContent = fmtRaceTime(Math.min(t, bc.tWin));
-    rem.textContent = st.remaining > 0.5 ? `残り ${Math.ceil(st.remaining / 10) * 10}m` : 'ゴール';
-    split.textContent = bc.pass1000 > 0 && t >= bc.pass1000 ? `1000m 通過 ${fmtRaceTime(bc.pass1000)}` : '';
+    put(clock, fmtRaceTime(Math.min(t, bc.tWin)));
+    put(rem, st.remaining > 0.5 ? `残り ${Math.ceil(st.remaining / 10) * 10}m` : 'ゴール');
+    put(split, bc.pass1000 > 0 && t >= bc.pass1000 ? `1000m 通過 ${fmtRaceTime(bc.pass1000)}` : '');
     // 巻き戻したら最初から数え直す
     if (evI > 0 && t < bc.events[evI - 1].t - 0.05) {
       evI = 0;
@@ -129,9 +149,21 @@ export function createRaceHud(view, race, opts = {}) {
     if (!view.playing && evI > 0 && t - bc.events[evI - 1].t < 4) cap.classList.add('on');
     const show = t > bc.tWin + 3;
     if (show && !resultShown) { resultShown = true; showResult(); } else if (!show && resultShown) { resultShown = false; result.classList.remove('on'); }
-    drawStrip(st);
-    void byId;
+    // 位置の帯は 1 秒に 20 回で足りる（全馬の位置が 1 画素動くのに 0.1 秒以上かかる）。止まっているときと巻き戻しはすぐ描く
+    if (!view.playing || Math.abs(t - stripAt) >= 0.05) { stripAt = t; drawStrip(st); }
   }
 
   return { node, frame, dispose() { clearTimeout(capTimer); } };
+}
+
+/**
+ * 順位欄の 1 行を今の状態に合わせる（牧場と育成モードの観戦で共通）。毎コマ 18 行ぶん呼ばれるので、変わった所だけ書く。
+ * 行そのものは作り直さない（落とし穴 50）。
+ */
+export function updateRankRow(row, r, hidden) {
+  if (row._ord !== r.order) { row._ord = r.order; row.style.order = r.order; row.dataset.n = r.order; }
+  if (row.hidden !== hidden) row.hidden = hidden;
+  if (hidden) return;
+  const gap = r.gap < 0.1 ? '先頭' : `${r.gap.toFixed(1)}m`;
+  if (row._gap !== gap) { row._gap = gap; row.lastChild.textContent = gap; }
 }

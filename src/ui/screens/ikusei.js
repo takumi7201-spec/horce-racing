@@ -3,7 +3,7 @@
 // プロフィールは localStorage に置く（数 KB。牧場のセーブの IndexedDB とは別）。
 // 画面は app.go('ik', { view }) で切り替える。レースの結果（走行ログ）は保存しないので app.ikRace に持つ。
 
-import { createRaceHud } from '../racehud.js';
+import { createRaceHud, updateRankRow } from '../racehud.js';
 import { el, card, table, button, toast, modal, ask, tabs, frameChip } from '../dom.js';
 import { icon } from '../icons.js';
 import { cardArt, cardArtIfReady, artRenderer, ART_SIZE } from '../../render3d/cardart.js';
@@ -1438,10 +1438,7 @@ function watchView(app) {
       for (const r of st.ranked) {
         const row = rows.get(r.id);
         if (!row) continue;
-        row.style.order = r.order;
-        row.dataset.n = r.order;
-        row.hidden = !(r.order <= shown || myIds.includes(r.id));
-        row.lastChild.textContent = r.gap < 0.1 ? '先頭' : `${r.gap.toFixed(1)}m`;
+        updateRankRow(row, r, !(r.order <= shown || myIds.includes(r.id)));
       }
     };
     view.onFinish = () => {

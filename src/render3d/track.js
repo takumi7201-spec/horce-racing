@@ -7,18 +7,19 @@
 import * as THREE from '../../vendor/three/three.module.min.js';
 import { posToWorld, elevationAt, trackBounds, SURFACE } from '../sim/course.js';
 import { yawForXForward, yawForZForward } from './orient.js';
-import { trackDetailTexture } from './speedfx.js';
+import { groundMaterial, mergeStatic, crownGeometry, leafMaterial, makeEnvUniforms } from './look.js';
 
 /** 走路に沿って頂点を並べる刻み（m）。細かくするとコーナーがなめらかになる。 */
-const STEP = 5;
+const STEP = 2.5;
 
 const COLORS = {
   // 走路と内馬場をはっきり分ける。同系の緑にすると、画面上で
   // どこが走路なのか分からなくなる（実際そうなって作り直した）。
-  turf: [0x35823c, 0x4aa054],      // 芝。刈り込みの縞を 2 色で出す
-  dirt: [0x80603e, 0x9a7a52],      // ダート
-  infield: 0x1b3f18,
-  outfield: 0x20471c,
+  // 芝は [葉の根もと, 葉先, 日焼けした所]、砂は [湿った窪み, 乾いた粒, 白く乾いた所]。実物の芝は青緑ではなく黄に寄った緑
+  turf: [0x2f4f1c, 0x86a84c, 0x9ca558],
+  dirt: [0x614a33, 0xa78965, 0xbda584],
+  rough: [0x2a4319, 0x6f8c42, 0x8d9150],     // 内馬場・外の伸びた草
+  winterRough: [0x6b6038, 0xb3a56c, 0xa3a062],   // 冬枯れの野芝
   rail: 0xf2f2f2,
   railPost: 0xdddddd,
   stand: 0xb9bec6,
@@ -28,52 +29,35 @@ const COLORS = {
 };
 
 /**
- * 走路（オーバルのリボン）を作る。
+ * 走路（オーバルのリボン）を作る。質感と刈り込みの縞はシェーダが描く（look.js の groundMaterial）ので、
+ * 頂点には「内ラチからの距離・周回位置（m）」と進行方向だけを持たせる。
  * 芝コースの上にダートコースは作らない。1 レース分だけ描く。
+ * yOut を渡すと外の縁をその高さへ下げる（走路の外の土手）。
  */
-function buildSurface(track, { surface, inner = 0, outer = null, stripe = 20 }) {
+function buildSurface(track, { inner = 0, outer = null, yOut = null, dy = 0 } = {}) {
   const out = outer ?? track.width;
   const n = Math.ceil(track.lap / STEP);
-  const closed = !track.straightCourse;
-  const count = closed ? n : n + 1;
-
+  // 1 周の継ぎ目は頂点を 2 重にする（周回位置を 0 から lap まで通すため。共有すると最後の 1 枚で布が逆流した）
+  const count = n + 1;
   const pos = new Float32Array(count * 2 * 3);
-  const col = new Float32Array(count * 2 * 3);
-  const uv = new Float32Array(count * 2 * 2);
-  const palette = surface === SURFACE.DIRT ? COLORS.dirt : COLORS.turf;
-  const c0 = new THREE.Color(palette[0]);
-  const c1 = new THREE.Color(palette[1]);
-
+  const trk = new Float32Array(count * 2 * 2);
+  const dir = new Float32Array(count * 2 * 2);
   for (let i = 0; i < count; i++) {
     const p = (i * track.lap) / n;
     const a = posToWorld(track, p, inner);
     const b = posToWorld(track, p, out);
-    const y = elevationAt(track, p);
-    pos[i * 6 + 0] = a.x; pos[i * 6 + 1] = y; pos[i * 6 + 2] = a.z;
-    pos[i * 6 + 3] = b.x; pos[i * 6 + 4] = y; pos[i * 6 + 5] = b.z;
-    // 刈り込みの縞。進行方向に一定間隔で色を変える。
-    const c = Math.floor(p / stripe) % 2 === 0 ? c0 : c1;
-    for (let k = 0; k < 2; k++) {
-      col[i * 6 + k * 3 + 0] = c.r;
-      col[i * 6 + k * 3 + 1] = c.g;
-      col[i * 6 + k * 3 + 2] = c.b;
-    }
-    uv[i * 4 + 0] = 0; uv[i * 4 + 1] = p / 20;
-    uv[i * 4 + 2] = 1; uv[i * 4 + 3] = p / 20;
+    const y = elevationAt(track, p) + dy;
+    pos.set([a.x, y, a.z, b.x, yOut ?? y, b.z], i * 6);
+    trk.set([inner, p, out, p], i * 4);
+    const cx = Math.cos(a.heading), cz = Math.sin(a.heading);
+    dir.set([cx, cz, cx, cz], i * 4);
   }
-
   const idx = [];
-  const segs = closed ? count : count - 1;
-  for (let i = 0; i < segs; i++) {
-    const j = (i + 1) % count;
-    const a0 = i * 2, a1 = i * 2 + 1, b0 = j * 2, b1 = j * 2 + 1;
-    idx.push(a0, b0, a1, a1, b0, b1);
-  }
-
+  for (let i = 0; i < n; i++) idx.push(i * 2, i * 2 + 2, i * 2 + 1, i * 2 + 1, i * 2 + 2, i * 2 + 3);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setAttribute('aTrk', new THREE.BufferAttribute(trk, 2));
+  geo.setAttribute('aDir', new THREE.BufferAttribute(dir, 2));
   geo.setIndex(faceUp(pos, idx));
   // 法線は上向きに固定する。computeVertexNormals に任せると、
   // リボンの巻き方向によっては全面が下向きになり、半球光の「地面色」で
@@ -105,30 +89,55 @@ function upNormals(n) {
   return a;
 }
 
-/** ラチ（柵）。内と外に立てる。 */
-function buildRail(track, off, { height = 1.1, thickness = 0.12 } = {}) {
+/**
+ * ラチ（柵）：丸みのある白い横木と、それを支える支柱。内と外に立てる。
+ * 以前は支柱の無い 1 枚の帯で、白い線が宙に浮いて見えた。支柱は走路の側から外へ少し傾けて（馬の脚が当たらない形）インスタンスでまとめる。
+ * lean は支柱の根もとが横木から離れる向き（+1 で外へ、-1 で内へ）。
+ */
+function buildRail(track, off, mat, { height = 1.1, r = 0.065, lean = -1 } = {}) {
   const n = Math.ceil(track.lap / STEP);
-  const closed = !track.straightCourse;
-  const count = closed ? n : n + 1;
-  const pos = new Float32Array(count * 2 * 3);
-  for (let i = 0; i < count; i++) {
+  const SEG = 6;
+  const pos = new Float32Array((n + 1) * SEG * 3), nor = new Float32Array(pos.length);
+  for (let i = 0; i <= n; i++) {
     const p = (i * track.lap) / n;
-    const w = posToWorld(track, p, off);
-    const y = elevationAt(track, p);
-    pos[i * 6 + 0] = w.x; pos[i * 6 + 1] = y + height - thickness; pos[i * 6 + 2] = w.z;
-    pos[i * 6 + 3] = w.x; pos[i * 6 + 4] = y + height; pos[i * 6 + 5] = w.z;
+    const w = posToWorld(track, p, off), o = posToWorld(track, p, off + 1);
+    const y = elevationAt(track, p) + height - r;
+    const ox = o.x - w.x, oz = o.z - w.z;
+    for (let k = 0; k < SEG; k++) {
+      const a = (k / SEG) * Math.PI * 2, c = Math.cos(a), q = Math.sin(a);
+      const j = (i * SEG + k) * 3;
+      pos[j] = w.x + ox * c * r; pos[j + 1] = y + q * r * 1.15; pos[j + 2] = w.z + oz * c * r;
+      nor[j] = ox * c; nor[j + 1] = q; nor[j + 2] = oz * c;
+    }
   }
   const idx = [];
-  const segs = closed ? count : count - 1;
-  for (let i = 0; i < segs; i++) {
-    const j = (i + 1) % count;
-    idx.push(i * 2, j * 2, i * 2 + 1, i * 2 + 1, j * 2, j * 2 + 1);
+  for (let i = 0; i < n; i++) for (let k = 0; k < SEG; k++) {
+    const a = i * SEG + k, b = i * SEG + ((k + 1) % SEG);
+    idx.push(a, a + SEG, b, b, a + SEG, b + SEG);
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   geo.setIndex(idx);
-  geo.computeVertexNormals();
-  return geo;
+  const rail = new THREE.Mesh(geo, mat);
+  rail.castShadow = true;
+  const N = Math.floor(track.lap / 3);
+  const posts = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.03, 0.036, 1, 5), mat, N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), d = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
+  for (let i = 0; i < N; i++) {
+    const p = (i * track.lap) / N;
+    const w = posToWorld(track, p, off), b = posToWorld(track, p, off + lean * 0.28);
+    const y = elevationAt(track, p);
+    d.set(w.x - b.x, height - 0.1, w.z - b.z);
+    const len = d.length();
+    q.setFromUnitVectors(up, d.normalize());
+    m.compose(new THREE.Vector3((w.x + b.x) / 2, y + (height - 0.1) / 2, (w.z + b.z) / 2), q, one.set(1, len, 1));
+    posts.setMatrixAt(i, m);
+  }
+  posts.castShadow = true;
+  const g = new THREE.Group();
+  g.add(rail, posts);
+  return g;
 }
 
 /**
@@ -144,8 +153,9 @@ function buildInfield(track) {
   let cx = 0, cz = 0, cy = 0;
   for (let i = 0; i < n; i++) {
     const p = (i * track.lap) / n;
-    const w = posToWorld(track, p, -0.4);
-    const y = elevationAt(track, p) - 0.06;
+    // 走路の縁の下へ少し潜らせる（手前で止めると、縁との隙間に 1.5m 下の遠景の地面が覗いた）
+    const w = posToWorld(track, p, 0.35);
+    const y = elevationAt(track, p) - 0.035;
     pos[(i + 1) * 3] = w.x; pos[(i + 1) * 3 + 1] = y; pos[(i + 1) * 3 + 2] = w.z;
     cx += w.x; cz += w.z; cy += y;
   }
@@ -248,7 +258,9 @@ function buildMarkers(track, group) {
  * 観客は 1 人を小さな箱 1 つにして InstancedMesh でまとめる（数千人を 1 回で描く）。
  */
 const CROWD = [0xf2f2f2, 0x1f2433, 0xbf3434, 0x3459b3, 0xd9bf4d, 0x595960, 0x8c6b4d, 0xe68ca6];
-function buildStand(track, group, rng = Math.random) {
+function buildStand(track, parent, rng = Math.random, time = { value: 0 }) {
+  const group = new THREE.Group();
+  parent.add(group);
   const w = track.width;
   const p0 = track.lap - track.homeStraight * 0.8;
   const p1 = track.lap + 70;
@@ -278,7 +290,8 @@ function buildStand(track, group, rng = Math.random) {
     m.rotation.x = -Math.PI / 2;
     m.rotation.z = -Math.atan2(dz, dx);
     m.position.set(midX + ox * 19, baseY + 0.06, midZ + oz * 19);
-    group.add(m);
+    m.receiveShadow = true;
+    parent.add(m);
   }
   const spots = [];
   const d0 = 32, tiers = 14;
@@ -297,7 +310,8 @@ function buildStand(track, group, rng = Math.random) {
   }
   const back = d1 - 2.4 + 10 * 0.95;
   box(back, back + 22, 0, 27, standMat);
-  const glass = new THREE.MeshPhongMaterial({ color: 0x38526b, shininess: 80, specular: 0x9fb6c8 });
+  // 空が映るガラス（反射は scene.environment から）
+  const glass = new THREE.MeshStandardMaterial({ color: 0x2b4257, roughness: 0.08, metalness: 0.75 });
   box(back - 0.3, back, 17.5, 26, glass, 0.98);
   box(back - 0.3, back, 2, 8.5, glass, 0.98);
   box(d0 - 4, back + 22, 27, 27.8, new THREE.MeshLambertMaterial({ color: 0x4d5766 }), 1.02);
@@ -323,17 +337,73 @@ function buildStand(track, group, rng = Math.random) {
       if (rng() < dens) people.push([t, d + rng() * 0.4, 0.06 + 0.42 + rng() * 0.08]);
     }
   }
-  const crowd = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 0.85, 0.4), new THREE.MeshLambertMaterial({ color: 0xffffff }), people.length);
+  // 2 万人を超えるので、直線に沿って区画に分ける（画面に入らない区画は描かれない。1 つにまとめると、端が少し写っただけで全員を描いた）
+  const BLOCKS = 10;
+  const blocks = Array.from({ length: BLOCKS }, () => []);
+  for (const p of people) blocks[Math.min(BLOCKS - 1, Math.floor((p[0] / length) * BLOCKS))].push(p);
+  const personGeo = personGeometry(), personMat = crowdMaterial(time);
   const mtx = new THREE.Matrix4();
-  const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+  const q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), vp = new THREE.Vector3();
   const one = new THREE.Vector3(1, 1, 1);
   const col = new THREE.Color();
-  people.forEach(([t, d, y], i) => {
-    mtx.compose(new THREE.Vector3(a.x + dx * t + ox * d, baseY + y, a.z + dz * t + oz * d), q, one);
-    crowd.setMatrixAt(i, mtx);
-    crowd.setColorAt(i, col.setHex(CROWD[Math.floor(rng() * CROWD.length)]));
-  });
-  group.add(crowd);
+  for (const list of blocks) {
+    if (!list.length) continue;
+    const crowd = new THREE.InstancedMesh(personGeo, personMat, list.length);
+    list.forEach(([t, d, y], i) => {
+      // 背丈と体の向きを少しずつ変える（同じ箱が並ぶと人形の列に見えた）
+      const hgt = 0.92 + rng() * 0.16;
+      q.setFromAxisAngle(up, yaw + (rng() - 0.5) * 0.7);
+      mtx.compose(vp.set(a.x + dx * t + ox * d, baseY + y, a.z + dz * t + oz * d), q, one.set(1, hgt, 1));
+      crowd.setMatrixAt(i, mtx);
+      crowd.setColorAt(i, col.setHex(CROWD[Math.floor(rng() * CROWD.length)]));
+    });
+    group.add(crowd);
+  }
+  // 段・建屋・柱は動かない箱なので 1 つにまとめる（60 回の描画が 1 回になる）
+  mergeStatic(group, { receiveShadow: false });
+}
+
+/** 観客 1 人：胴（肩へ広がる箱）と頭。頭は服の色を掛けない（aSkin）。 */
+function personGeometry() {
+  const body = new THREE.BoxGeometry(0.42, 0.62, 0.26);
+  const p = body.attributes.position;
+  for (let i = 0; i < p.count; i++) if (p.getY(i) < 0) p.setXYZ(i, p.getX(i) * 0.8, p.getY(i), p.getZ(i) * 0.9);
+  body.translate(0, -0.1, 0);
+  const head = new THREE.OctahedronGeometry(0.15, 0).translate(0, 0.36, 0);
+  const pos = [], nor = [], skin = [];
+  for (const [g, k] of [[body.toNonIndexed(), 0], [head, 1]]) {
+    pos.push(...g.attributes.position.array);
+    nor.push(...g.attributes.normal.array);
+    for (let i = 0; i < g.attributes.position.count; i++) skin.push(k === 0 ? 0 : g.attributes.position.getY(i) > 0.37 || g.attributes.position.getZ(i) > 0.05 ? 2 : 1);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  geo.setAttribute('aSkin', new THREE.Float32BufferAttribute(skin, 1));
+  return geo;
+}
+
+/** 観客の材質：頭は肌と髪の色、体は 1 人ずつ違う拍子で小さく揺れる（止まった人形の列に見えないように）。 */
+function crowdMaterial(time) {
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = time;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aSkin; varying float vSkin; uniform float uTime;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+vSkin = aSkin;
+#ifdef USE_INSTANCING
+float ph = instanceMatrix[3].x * 3.7 + instanceMatrix[3].z * 5.3;
+transformed.y += max(0.0, sin(uTime * (3.0 + fract(ph) * 2.5) + ph)) * 0.05;
+transformed.x += sin(uTime * 1.3 + ph * 1.7) * 0.025 * (position.y + 0.4);
+#endif`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vSkin;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+if (vSkin > 0.5) diffuseColor.rgb = vSkin > 1.4 ? vec3(0.035, 0.026, 0.02) : vec3(0.62, 0.4, 0.28);`);
+  };
+  mat.customProgramCacheKey = () => 'crowd1';
+  return mat;
 }
 
 /**
@@ -384,51 +454,65 @@ export function buildGate(track, start, count, { gateW = 1.05, railGap = 1 } = {
     const m = put(wheel, pad, off, depth / 2, 0.45);
     m.rotation.z = Math.PI / 2;
   }
-  // 馬番：前の梁に数字の板（字はキャンバスで描く。数字だけ。落とし穴 16）
+  // 馬番：前の梁に数字の板（字はキャンバスで描く。数字だけ。落とし穴 16）。1 枚の布に並べ、板も 1 つの形にまとめる
+  const C = 6, R = Math.ceil(count / C);
+  const cv = document.createElement('canvas');
+  cv.width = C * 64; cv.height = R * 64;
+  const x = cv.getContext('2d');
+  x.fillStyle = '#295c42'; x.fillRect(0, 0, cv.width, cv.height);
+  x.fillStyle = '#fff'; x.font = 'bold 44px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  const pos = [], uv = [], idx = [], v = new THREE.Vector3(), rot = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
   for (let k = 0; k < count; k++) {
-    const c = document.createElement('canvas');
-    c.width = 64; c.height = 64;
-    const x = c.getContext('2d');
-    x.fillStyle = '#295c42'; x.fillRect(0, 0, 64, 64);
-    x.fillStyle = '#fff'; x.font = 'bold 44px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
-    x.fillText(String(k + 1), 32, 34);
-    const tex = new THREE.CanvasTexture(c);
-    const m = put(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshBasicMaterial({ map: tex }), railGap + k * gateW, -0.16, 2.85);
+    const cx = k % C, cy = Math.floor(k / C);
+    x.fillText(String(k + 1), cx * 64 + 32, cy * 64 + 34);
     // 板は前（走ってくる側から読める）へ向ける
-    m.rotation.y = yaw;
+    const w = posToWorld(track, p0 + 0.16, railGap + k * gateW), y = elevationAt(track, p0 + 0.16) + 2.85;
+    for (const [a, b] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      v.set((a - 0.5) * 0.5, (b - 0.5) * 0.5, 0).applyQuaternion(rot);
+      pos.push(w.x + v.x, y + v.y, w.z + v.z);
+      uv.push((cx + a) / C, 1 - (cy + 1 - b) / R);
+    }
+    idx.push(k * 4, k * 4 + 1, k * 4 + 2, k * 4 + 2, k * 4 + 1, k * 4 + 3);
   }
+  mergeStatic(g, { castShadow: true, receiveShadow: true });
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const ng = new THREE.BufferGeometry();
+  ng.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  ng.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  ng.setIndex(idx);
+  g.add(new THREE.Mesh(ng, new THREE.MeshBasicMaterial({ map: tex })));
   return g;
 }
 
 /** 遠景。走路の外に地面と木を置く。何も無いと浮いて見える。 */
-function buildSurrounds(track, group, rng = Math.random, winter = false) {
+function buildSurrounds(track, group, rng, { winter, env, rough, field }) {
   const b = trackBounds(track);
   const { lo } = elevationRange(track);
   const base = lo - 1.5;   // 走路より必ず下。でないと外周が走路を隠す
   const w = (b.maxX - b.minX) * 2.4;
   const d = (b.maxZ - b.minZ) * 2.4;
-  const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(w, d),
-    new THREE.MeshLambertMaterial({ color: winter ? 0x5f5833 : COLORS.outfield }),
-  );
-  ground.rotation.x = -Math.PI / 2;
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2), field);
   ground.position.set(b.cx, base, b.cz);
   group.add(ground);
+  // 外ラチの外の土手：走路の縁から遠景の地面までなだらかにつなぐ（以前は 1.5m の段が切れ落ちて、走路が宙の板に見えた）
+  if (!track.straightCourse) {
+    const bank = new THREE.Mesh(buildSurface(track, { inner: track.width, outer: track.width + 34, yOut: base + 0.03, dy: -0.02 }), rough);
+    bank.receiveShadow = true;
+    group.add(bank);
+  }
 
-  // 木。インスタンス描画でまとめる。
-  const trunkGeo = new THREE.CylinderGeometry(0.4, 0.5, 3, 5);
-  // 丸い樹冠（Godot 版と同じ。円錐は針葉樹の植林に見えた）
-  const crownGeo = new THREE.SphereGeometry(3.4, 10, 8);
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x4a3a28 });
-  const crownMat = new THREE.MeshLambertMaterial({ color: 0x3f6e33 });
-  const N = 160;
+  // 木。インスタンス描画でまとめる。樹冠は葉の塊を重ねた形を 2 種類（同じ形が並ぶと植木に見える）
+  const trunkGeo = new THREE.CylinderGeometry(0.22, 0.42, 4, 6);
+  const N = 230;
   const rails = [];
   for (let p = 0; p < track.lap; p += 12) rails.push(posToWorld(track, p, track.width));
-  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
-  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, N);
-  const m = new THREE.Matrix4();
-  let k = 0;
-  for (let i = 0; i < N * 4 && k < N; i++) {
+  const sA = posToWorld(track, track.lap - track.homeStraight * 0.8, track.width);
+  const sB = posToWorld(track, track.lap + 70, track.width), sN = posToWorld(track, track.lap - 10, track.width + 1), sM = posToWorld(track, track.lap - 10, track.width);
+  const sL = Math.hypot(sB.x - sA.x, sB.z - sA.z);
+  const sD = { x: (sB.x - sA.x) / sL, z: (sB.z - sA.z) / sL, len: sL }, sO = { x: sN.x - sM.x, z: sN.z - sM.z };
+  const spots = [];
+  for (let i = 0; i < N * 5 && spots.length < N; i++) {
     const x = b.cx + (rng() - 0.5) * w * 0.85;
     const z = b.cz + (rng() - 0.5) * d * 0.85;
     // 走路の内側と外周のすぐ外は空けておく。
@@ -436,64 +520,110 @@ function buildSurrounds(track, group, rng = Math.random, winter = false) {
     const dz = Math.abs(z - b.cz) / ((b.maxZ - b.minZ) / 2);
     const r = Math.hypot(dx, dz);
     if (r < 1.25) continue;
-    // 外ラチから 30m の内には植えない（中継の追いのカメラが外ラチの外 24m を走る。コーナーの外の木が手前に立って馬群を隠した）
-    if (rails.some((q) => Math.hypot(q.x - x, q.z - z) < 30)) continue;
-    const s = 0.7 + rng() * 0.9;
-    m.makeScale(s, s, s);
-    m.setPosition(x, base + 1.5 * s, z);
-    trunks.setMatrixAt(k, m);
-    m.setPosition(x, base + 5.4 * s, z);
-    crowns.setMatrixAt(k, m);
-    k++;
+    // 外ラチから 34m の内には植えない（中継の追いのカメラが外ラチの外 24m を走る。コーナーの外の木が手前に立って馬群を隠した）
+    if (rails.some((q) => Math.hypot(q.x - x, q.z - z) < 34)) continue;
+    // スタンドの敷地にも植えない（観客席の中から木が生えた）
+    if (!track.straightCourse) {
+      const along = (x - sA.x) * sD.x + (z - sA.z) * sD.z, side = (x - sA.x) * sO.x + (z - sA.z) * sO.z;
+      if (along > -30 && along < sD.len + 30 && side > -5 && side < 95) continue;
+    }
+    spots.push([x, z, 0.75 + rng() * 0.9, rng()]);
   }
-  trunks.count = k; crowns.count = k;
-  group.add(trunks, crowns);
+  // 遠くの林の帯：敷地の端をぐるりと囲む（地平に何も無いと、走路が台の上に乗った模型に見えた）
+  {
+    const M = 340;
+    const belt = new THREE.InstancedMesh(crownGeometry(5, 6, 0), leafMaterial(env), M);
+    const mm = new THREE.Matrix4(), qq = new THREE.Quaternion(), cc = new THREE.Color();
+    for (let i = 0; i < M; i++) {
+      const a = (i / M) * Math.PI * 2 + rng() * 0.02, k = 0.98 + rng() * 0.16;
+      const s = 7 + rng() * 5;
+      mm.compose(new THREE.Vector3(b.cx + Math.cos(a) * w * 0.5 * k, base + s * 0.28, b.cz + Math.sin(a) * d * 0.5 * k), qq.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rng() * 6), new THREE.Vector3(s * 1.7, s * (0.8 + rng() * 0.5), s * 1.7));
+      belt.setMatrixAt(i, mm);
+      belt.setColorAt(i, winter && rng() < 0.5 ? cc.setHSL(0.08, 0.3, 0.2) : cc.setHSL(0.26 + rng() * 0.06, 0.38, 0.17 + rng() * 0.05));
+    }
+    group.add(belt);
+  }
+  const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x4a3b2c }), spots.length);
+  const leaf = leafMaterial(env);
+  const crowns = [3, 8].map((seed) => new THREE.InstancedMesh(crownGeometry(seed), leaf, Math.ceil(spots.length / 2)));
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), v = new THREE.Vector3(), sc = new THREE.Vector3(), c = new THREE.Color();
+  spots.forEach(([x, z, s, t], i) => {
+    trunks.setMatrixAt(i, m.compose(v.set(x, base + 2 * s, z), q.identity(), sc.set(s, s, s)));
+    const mesh = crowns[i % 2], k = i >> 1;
+    q.setFromAxisAngle(up, t * 6.28);
+    mesh.setMatrixAt(k, m.compose(v.set(x, base + 6.1 * s, z), q, sc.set(3.9 * s, (3.5 + t * 1.6) * s, 3.9 * s)));
+    // 冬は半分ほどが落葉の色（常緑の木も残す）
+    if (winter && t < 0.55) c.setHSL(0.075 + t * 0.05, 0.36, 0.27);
+    else c.setHSL(0.245 + t * 0.07, 0.46, 0.255 + (t * 7 % 1) * 0.07);
+    mesh.setColorAt(k, c);
+  });
+  crowns[1].count = spots.length >> 1;
+  // 木の足もとの陰（低い影の布は馬群の周りにしか張らないので、置いておく）
+  const shade = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 16).rotateX(-Math.PI / 2), softShade(0.42), spots.length);
+  spots.forEach(([x, z, s], i) => shade.setMatrixAt(i, m.compose(v.set(x + 1.2 * s, base + 0.06, z - 0.8 * s), q.identity(), sc.set(5.2 * s, 1, 4.6 * s))));
+  shade.renderOrder = 1;
+  group.add(trunks, ...crowns, shade);
 }
+
+/** 縁がぼけた黒い丸（足もとの陰）。布を持たず、中心からの距離で薄める。 */
+export function softShade(opacity) {
+  const mat = new THREE.MeshBasicMaterial({ color: 0x050805, transparent: true, opacity, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  mat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec2 vSh;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvSh = position.xz;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 vSh;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\nfloat sd = max(0.0, 1.0 - dot(vSh, vSh)); diffuseColor.a *= sd * sd * (3.0 - 2.0 * sd);');
+  };
+  mat.customProgramCacheKey = () => 'shade1';
+  return mat;
+}
+
+/** 馬場状態 → 濡れ具合（0 良〜1 不良）。 */
+const WETNESS = { 良: 0, 稍重: 0.3, 重: 0.65, 不良: 1 };
 
 /**
  * コース一式を作って Group で返す。
  * @param {object} track buildTrack の返り値
+ * @param {{env?:object, ground?:string, time?:{value:number}}} o env は太陽と空の色（look.js の makeEnvUniforms）、time は観客の揺れの時計
  */
-export function buildTrackMesh(track, { stand = true, surrounds = true, rng = Math.random, winter = false } = {}) {
+export function buildTrackMesh(track, { stand = true, surrounds = true, rng = Math.random, winter = false, env = makeEnvUniforms(), ground = '良', time = { value: 0 } } = {}) {
   const group = new THREE.Group();
   group.name = 'track';
+  const dirt = track.surface === SURFACE.DIRT;
+  const wet = WETNESS[ground] ?? 0;
 
-  // 細かな質感（芝の葉・砂の粒・むら）を刈り込みの縞に掛ける。uv は横が走路の幅で 0..1、縦が 20m で 1 なので、約 6m で一回りさせる
-  // （2.5m で回すと 1 画素が 1cm になり、少し離れただけでミップマップに均されて 1 色に戻った）
-  const detail = trackDetailTexture(track.surface === SURFACE.DIRT).clone();
-  detail.needsUpdate = true;
-  detail.repeat.set(Math.max(3, Math.round(track.width / 6)), 20 / 6);
-  const surfMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, map: detail });
-  const surf = new THREE.Mesh(buildSurface(track, { surface: track.surface }), surfMat);
+  const surfMat = groundMaterial({ kind: dirt ? 'dirt' : 'turf', track: true, env, wet, colors: dirt ? COLORS.dirt : COLORS.turf, stripe: dirt ? 0 : 20, width: track.width });
+  const surf = new THREE.Mesh(buildSurface(track), surfMat);
   surf.receiveShadow = true;
   group.add(surf);
+  const roughCol = winter ? COLORS.winterRough : COLORS.rough;
+  // 冬は内馬場の野芝が茶色く休む（走路は洋芝を播いて緑のまま）
+  const field = groundMaterial({ kind: 'field', env, wet: wet * 0.5, colors: roughCol });
+  const bankMat = groundMaterial({ kind: 'field', track: true, env, wet: wet * 0.5, colors: roughCol });
 
   if (!track.straightCourse) {
-    group.add(new THREE.Mesh(
-      buildInfield(track),
-      // 冬は内馬場の野芝が茶色く休む（走路は洋芝を播いて緑のまま）
-      new THREE.MeshLambertMaterial({ color: winter ? 0x5e5530 : COLORS.infield, side: THREE.DoubleSide }),
-    ));
+    const inf = new THREE.Mesh(buildInfield(track), field);
+    inf.receiveShadow = true;
+    group.add(inf);
   }
 
   // 米国の競馬場は芝コースがダートの内側にある（日本と逆）。ダートのレースでは内ラチの内に芝の帯を敷く。
-  // 敷かないと内馬場が日本と同じ暗い緑一色になり、米国の競馬場に見えない。
-  if (track.abroad && track.surface === SURFACE.DIRT && !track.straightCourse) {
-    const inner = new THREE.Mesh(buildSurface(track, { surface: SURFACE.TURF, inner: -26, outer: -5 }), surfMat);
-    inner.position.y = -0.03;
+  // 敷かないと内馬場が日本と同じ緑一色になり、米国の競馬場に見えない。
+  const usTurf = track.abroad && dirt && !track.straightCourse;
+  if (usTurf) {
+    const inner = new THREE.Mesh(buildSurface(track, { inner: -26, outer: -5, dy: -0.03 }), groundMaterial({ kind: 'turf', track: true, env, wet, colors: COLORS.turf, stripe: 20 }));
+    inner.receiveShadow = true;
     group.add(inner);
   }
 
-  // ラチは細い板なので、光の当たり方より「白い線」として見えることが大事。
-  const railMat = new THREE.MeshBasicMaterial({ color: COLORS.rail, side: THREE.DoubleSide });
-  if (track.abroad && track.surface === SURFACE.DIRT && !track.straightCourse) group.add(new THREE.Mesh(buildRail(track, -5), railMat));
-  group.add(new THREE.Mesh(buildRail(track, 0.1), railMat));
-  group.add(new THREE.Mesh(buildRail(track, track.width - 0.1, { height: 1.3 }), railMat));
+  // ラチは白い樹脂の丸棒。陰の側も白く見えるよう、少し自分で光らせる
+  const railMat = new THREE.MeshLambertMaterial({ color: COLORS.rail, emissive: 0x3c4046 });
+  if (usTurf) group.add(buildRail(track, -5, railMat));
+  group.add(buildRail(track, 0.1, railMat));
+  group.add(buildRail(track, track.width - 0.1, railMat, { height: 1.3, lean: 1 }));
 
   buildMarkers(track, group);
-  if (stand && !track.straightCourse) buildStand(track, group, rng);
-  if (surrounds) buildSurrounds(track, group, rng, winter);
-
+  if (stand && !track.straightCourse) buildStand(track, group, rng, time);
+  if (surrounds) buildSurrounds(track, group, rng, { winter, env, rough: track.straightCourse ? field : bankMat, field });
   return group;
 }
 
