@@ -1,0 +1,25 @@
+[remap]
+
+importer="wavefront_obj"
+importer_version=1
+type="Mesh"
+uid="uid://ck8u08og2kvtw"
+path="res://.godot/imported/person.obj-d56c9e8b45d453549eba9d35dcd33219.mesh"
+
+[deps]
+
+files=["res://.godot/imported/person.obj-d56c9e8b45d453549eba9d35dcd33219.mesh"]
+
+source_file="res://assets/look/person.obj"
+dest_files=["res://.godot/imported/person.obj-d56c9e8b45d453549eba9d35dcd33219.mesh", "res://.godot/imported/person.obj-d56c9e8b45d453549eba9d35dcd33219.mesh"]
+
+[params]
+
+generate_tangents=true
+generate_lods=true
+generate_shadow_mesh=true
+generate_lightmap_uv2=false
+generate_lightmap_uv2_texel_size=0.2
+scale_mesh=Vector3(1, 1, 1)
+offset_mesh=Vector3(0, 0, 0)
+force_disable_mesh_compression=false

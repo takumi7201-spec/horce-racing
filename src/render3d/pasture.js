@@ -8,7 +8,10 @@
 // 座標：カメラは -z 側から +z を向いて立つ。この向きでは画面の右が -x になる。
 
 import * as THREE from '../../vendor/three/three.module.min.js';
-import { makeHorse } from './horse3d.js';
+import { makeHorse, disposeHorse } from './horse3d.js';
+import { batchHorse } from './horsebatch.js';
+import { setupRenderer, makeAutoRes, makeSkyDome, skyEnvironment, makeEnvUniforms, crownGeometry, leafMaterial, grassTexture, noiseTexture, mergeStatic, isHandheld } from './look.js';
+import { softShade } from './track.js';
 import { yawForZForward } from './orient.js';
 
 /** 放牧地（柵の内側で馬が歩ける範囲）。 */
@@ -54,62 +57,18 @@ function valueNoise(seed) {
   };
 }
 
-function makeSky() {
-  const R = 900;
-  const geo = new THREE.SphereGeometry(R, 24, 16);
-  const top = new THREE.Color(0x3f8fe0);
-  const mid = new THREE.Color(0x8cc4ef);
-  const bot = new THREE.Color(0xe3f1f8);
-  const pos = geo.attributes.position;
-  const col = new Float32Array(pos.count * 3);
-  const c = new THREE.Color();
-  for (let i = 0; i < pos.count; i++) {
-    const y = Math.max(0, pos.getY(i) / R);
-    if (y < 0.18) c.copy(bot).lerp(mid, y / 0.18);
-    else c.copy(mid).lerp(top, Math.min(1, (y - 0.18) / 0.5));
-    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
-    vertexColors: true, side: THREE.BackSide, depthWrite: false, fog: false,
-  }));
-  m.renderOrder = -10;
-  return m;
-}
-
-/** 雲。ぼかした円を重ねた絵をスプライトに貼る（キャンバスに記号は描かない）。 */
-function cloudTexture(rand) {
-  const c = document.createElement('canvas');
-  c.width = 256; c.height = 128;
-  const g = c.getContext('2d');
-  for (let i = 0; i < 14; i++) {
-    const x = 40 + rand() * 176;
-    const y = 52 + rand() * 36 - Math.abs(x - 128) * 0.12;
-    const r = 22 + rand() * 30;
-    const grd = g.createRadialGradient(x, y, 0, x, y, r);
-    grd.addColorStop(0, 'rgba(255,255,255,0.95)');
-    grd.addColorStop(0.6, 'rgba(255,255,255,0.55)');
-    grd.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = grd;
-    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
 /**
  * 地面。手前の放牧地は平ら、奥へ行くほど丘になって地平線を隠す。
- * まだらは頂点色で付ける（テクスチャを持たずに済む）。
+ * 大きなまだらは頂点色、近くの葉の質感と凹凸はシェーダ（look.js の芝の布）。頂点色だけだと、足もとが緑の絨毯に見えた。
  */
 function makeGround(noise) {
   const geo = new THREE.PlaneGeometry(900, 900, 180, 180);
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position;
   const col = new Float32Array(pos.count * 3);
-  const light = new THREE.Color(0x8cc95a);
-  const dark = new THREE.Color(0x4f9a3a);
-  const dry = new THREE.Color(0xb8c06a);
+  const light = new THREE.Color(0x86b04c);
+  const dark = new THREE.Color(0x4a7a2c);
+  const dry = new THREE.Color(0xaaa857);
   const c = new THREE.Color();
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i);
@@ -125,7 +84,28 @@ function makeGround(noise) {
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.computeVertexNormals();
-  const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTex = { value: grassTexture() };
+    sh.uniforms.uNoise = { value: noiseTexture() };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec2 vG;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvG = position.xz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vG; uniform sampler2D uTex, uNoise; vec2 gT;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+{
+  float dist = length(vViewPosition);
+  float far1 = smoothstep(8.0, 40.0, dist);
+  vec4 a = texture2D(uTex, vG / 1.3), b = texture2D(uTex, vG * mat2(0.9, 0.44, -0.44, 0.9) / 5.3);
+  vec4 t = mix(a, b, 0.3 + 0.7 * far1);
+  vec4 n = texture2D(uNoise, vG / 23.0);
+  diffuseColor.rgb *= mix(0.62, 1.34, clamp((t.r - 0.3) * 1.6, 0.0, 1.0)) * (0.84 + 0.32 * n.g);
+  diffuseColor.rgb *= mix(0.66 + 0.46 * t.a, 0.95, far1);
+  gT = (t.gb * 2.0 - 1.0) * (1.0 - 0.9 * smoothstep(30.0, 120.0, dist));
+}`)
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize(normal + (viewMatrix * vec4(gT.x * 0.8, 0.0, gT.y * 0.8, 0.0)).xyz);');
+  };
+  mat.customProgramCacheKey = () => 'meadow1';
+  const m = new THREE.Mesh(geo, mat);
   m.receiveShadow = true;
   return m;
 }
@@ -138,25 +118,34 @@ function makeGround(noise) {
 function makeGrass(rand, uniforms) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute([
-    -0.03, 0, 0, 0.03, 0, 0, 0, 0.26, 0.02,
+    // 根もとから中ほどまでは細い帯、そこから前へしなって尖る（3 角 1 枚だと棘に見えた）
+    -0.016, 0, 0, 0.016, 0, 0, -0.012, 0.15, 0.012, 0.012, 0.15, 0.012, 0, 0.27, 0.06,
   ], 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
+  geo.setIndex([0, 1, 2, 2, 1, 3, 2, 3, 4]);
   const mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uTime = uniforms.uTime;
-    sh.vertexShader = `uniform float uTime;\n${sh.vertexShader}`.replace(
+    // 根もとは暗く、葉先ほど明るい（日が透ける）。葉の間に奥行きが出る
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vH;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= mix(vec3(0.42, 0.46, 0.3), vec3(1.35, 1.3, 0.95), vH);')
+      // 裏から見た葉も上を向いた面として照らす（両面描きは裏の法線を返すので、葉の半分が真っ黒になった）
+      .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal = normalize(vNormal);');
+    sh.vertexShader = `uniform float uTime; varying float vH;\n${sh.vertexShader}`.replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
+      vH = clamp(position.y / 0.27, 0.0, 1.0);
       #ifdef USE_INSTANCING
         vec2 base = instanceMatrix[3].xz;
         float sway = sin(uTime * 1.7 + base.x * 0.35 + base.y * 0.21) * 0.5
                    + sin(uTime * 2.9 + base.x * 0.9) * 0.2;
-        transformed.x += sway * 0.06 * position.y / 0.26;
+        transformed.x += sway * 0.07 * vH * vH;
       #endif`,
     );
   };
-  const N = 14000;
+  const N = isHandheld() ? 12000 : 20000;
   const mesh = new THREE.InstancedMesh(geo, mat, N);
+  mesh.receiveShadow = true;
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
@@ -175,7 +164,7 @@ function makeGrass(rand, uniforms) {
     s.set(k, k * (0.7 + rand() * 0.6), k);
     m.compose(p, q, s);
     mesh.setMatrixAt(i, m);
-    c.setHSL(0.24 + rand() * 0.08, 0.5 + rand() * 0.2, 0.32 + rand() * 0.16);
+    c.setHSL(0.215 + rand() * 0.07, 0.42 + rand() * 0.18, 0.27 + rand() * 0.13);
     mesh.setColorAt(i, c);
   }
   mesh.frustumCulled = false;
@@ -225,71 +214,68 @@ function makeFence(lines) {
   posts.forEach(([x, z], i) => { pm.setMatrixAt(i, m.makeTranslation(x, 0.66, z)); });
   pm.castShadow = true;
   group.add(pm);
+  mergeStatic(group, { castShadow: true });
   return group;
 }
 
 /**
- * 秋の広葉樹。幹 1 本に葉の塊を 4〜6 個。黄・橙・緑を混ぜる。
- * 全部インスタンスなので数十本でも描画呼び出しは 2 回。
+ * 秋の広葉樹。幹 1 本に葉の塊を重ねた樹冠。黄・橙・緑を混ぜる。
+ * 全部インスタンスなので数十本でも描画呼び出しは 4 回。
  */
-function makeTrees(rand, spots) {
-  const trunks = [];
-  const blobs = [];
-  const palette = [0xf2c230, 0xe8a51c, 0xf7d64a, 0xd9831b, 0x9cbf3c, 0xc9b82e, 0x6fa83a];
-  for (const [x, z, size] of spots) {
-    const h = (2.2 + rand() * 1.4) * size;
-    trunks.push([x, z, h, size]);
-    const col = palette[Math.floor(rand() * palette.length)];
-    const nb = 4 + Math.floor(rand() * 3);
-    for (let i = 0; i < nb; i++) {
-      const a = rand() * Math.PI * 2;
-      const r = (0.4 + rand() * 1.1) * size;
-      blobs.push([
-        x + Math.cos(a) * r, h + (0.6 + rand() * 1.8) * size, z + Math.sin(a) * r,
-        (1.3 + rand() * 0.9) * size, col, rand(),
-      ]);
+function makeTrees(rand, spots, env) {
+  const palette = [0xd6a02a, 0xc4811e, 0xdcb23c, 0xb5661a, 0x8aa238, 0xa99c2c, 0x5f8a34, 0x4d7a30];
+  const trees = spots.map(([x, z, size]) => ({ x, z, size, h: (2.2 + rand() * 1.4) * size, col: palette[Math.floor(rand() * palette.length)], t: rand() }));
+  const group = new THREE.Group();
+  const tm = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.13, 0.27, 1, 7), new THREE.MeshLambertMaterial({ color: 0x54402f }), trees.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0);
+  const p = new THREE.Vector3(), s = new THREE.Vector3(), c = new THREE.Color();
+  trees.forEach(({ x, z, h, size }, i) => tm.setMatrixAt(i, m.compose(p.set(x, h / 2 + 0.3, z), q.identity(), s.set(size, h + 1.2, size))));
+  tm.castShadow = true;
+  group.add(tm);
+  // 樹冠は葉の塊を重ねた形を 3 種類（look.js）。葉の明暗と、縁のちぎれはシェーダが描く
+  const leaf = leafMaterial(env);
+  for (let k = 0; k < 3; k++) {
+    const mine = trees.filter((_, i) => i % 3 === k);
+    const cm = new THREE.InstancedMesh(crownGeometry(3 + k * 5, 8, 2), leaf, mine.length);
+    mine.forEach(({ x, z, h, size, col, t }, i) => {
+      const r = (2.3 + t * 0.7) * size;
+      q.setFromAxisAngle(up, t * 6.28);
+      cm.setMatrixAt(i, m.compose(p.set(x, h + r * 0.72, z), q, s.set(r, r * (0.95 + t * 0.35), r)));
+      cm.setColorAt(i, c.set(col).offsetHSL((t - 0.5) * 0.02, -0.04, (t - 0.5) * 0.06));
+    });
+    cm.castShadow = true;
+    group.add(cm);
+  }
+  return group;
+}
+
+/** 針葉樹 1 本：裾の広がった円錐を 4 段。裾はぎざぎざ、段の付け根は暗い（円錐 1 つだと積み木に見えた）。 */
+function firGeometry() {
+  const pos = [], col = [], idx = [];
+  const T = 4, K = 14;
+  for (let t = 0; t < T; t++) {
+    const y0 = -0.42 + t * 0.21, y1 = y0 + 0.36, r = 1.05 - t * 0.24, base = pos.length / 3;
+    pos.push(0, y1, 0); col.push(0.62, 0.62, 0.62);
+    for (let i = 0; i < K; i++) {
+      const a = ((i + t * 0.5) / K) * Math.PI * 2, tip = i % 2 === 0;
+      const rr = r * (tip ? 1 : 0.66);
+      pos.push(Math.cos(a) * rr, y0 + (tip ? -0.02 : 0.035), Math.sin(a) * rr);
+      const k = tip ? 1.25 : 0.6; col.push(k, k, k);
+      idx.push(base, base + 1 + ((i + 1) % K), base + 1 + i);
     }
   }
-  const group = new THREE.Group();
-  const tm = new THREE.InstancedMesh(
-    new THREE.CylinderGeometry(0.16, 0.26, 1, 6),
-    new THREE.MeshLambertMaterial({ color: 0x5a4030 }),
-    trunks.length,
-  );
-  const m = new THREE.Matrix4();
-  const q = new THREE.Quaternion();
-  const p = new THREE.Vector3();
-  const s = new THREE.Vector3();
-  trunks.forEach(([x, z, h, size], i) => {
-    m.compose(p.set(x, h / 2, z), q.identity(), s.set(size, h + 0.6, size));
-    tm.setMatrixAt(i, m);
-  });
-  tm.castShadow = true;
-  const bm = new THREE.InstancedMesh(
-    new THREE.IcosahedronGeometry(1, 1),
-    new THREE.MeshLambertMaterial({ flatShading: true }),
-    blobs.length,
-  );
-  const c = new THREE.Color();
-  blobs.forEach(([x, y, z, r, col, t], i) => {
-    m.compose(p.set(x, y, z), q.identity(), s.set(r, r * 0.85, r));
-    bm.setMatrixAt(i, m);
-    c.set(col).offsetHSL((t - 0.5) * 0.02, 0, (t - 0.5) * 0.12);
-    bm.setColorAt(i, c);
-  });
-  bm.castShadow = true;
-  group.add(tm, bm);
-  return group;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
 }
 
 /** 遠くの針葉樹の帯。霧に溶けて青みがかる。 */
 function makeTreeline(rand, noise) {
   const N = 260;
-  const mesh = new THREE.InstancedMesh(
-    new THREE.ConeGeometry(1, 1, 6),
-    new THREE.MeshLambertMaterial({ color: 0x2f6a34 }),
-    N,
-  );
+  const mesh = new THREE.InstancedMesh(firGeometry(), new THREE.MeshLambertMaterial({ vertexColors: true }), N);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const p = new THREE.Vector3();
@@ -304,7 +290,7 @@ function makeTreeline(rand, noise) {
     const h = 7 + rand() * 7;
     m.compose(p.set(x, y + h / 2 - 0.5, z), q.identity(), s.set(h * 0.28, h, h * 0.28));
     mesh.setMatrixAt(i, m);
-    mesh.setColorAt(i, c.setHSL(0.3 + rand() * 0.06, 0.4, 0.2 + rand() * 0.1));
+    mesh.setColorAt(i, c.setHSL(0.27 + rand() * 0.09, 0.3, 0.13 + rand() * 0.07));
   }
   return mesh;
 }
@@ -312,9 +298,29 @@ function makeTreeline(rand, noise) {
 /** 厩舎と母屋。赤い屋根の木造。 */
 function makeBuildings() {
   const group = new THREE.Group();
-  const wall = new THREE.MeshLambertMaterial({ color: 0xf2ead8 });
-  const wood = new THREE.MeshLambertMaterial({ color: 0xa04a32 });
-  const roof = new THREE.MeshLambertMaterial({ color: 0x5a3a30 });
+  // 板壁の継ぎ目と屋根板の段は、位置から計算して描く（布を持たない）。1 色の箱だと積み木に見えた
+  const siding = (color, code, key) => {
+    const mat = new THREE.MeshLambertMaterial({ color });
+    mat.onBeforeCompile = (sh) => {
+      sh.uniforms.uNoise = { value: noiseTexture() };
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vB; varying vec3 vBn;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvB = position; vBn = normal;');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vB; varying vec3 vBn; uniform sampler2D uNoise;').replace('#include <color_fragment>', `#include <color_fragment>\n{ ${code} }`);
+    };
+    mat.customProgramCacheKey = () => key;
+    return mat;
+  };
+  const boards = `float u = abs(vBn.x) > 0.5 ? vB.z : vB.x; float b = u / 0.42; float id = floor(b);
+    float edge = smoothstep(0.0, 0.09, fract(b)) * smoothstep(1.0, 0.91, fract(b));
+    float tone = texture2D(uNoise, vec2(id * 0.137, vB.y * 0.05)).r, grain = texture2D(uNoise, vec2(u * 1.7, vB.y * 0.12)).a;
+    diffuseColor.rgb *= mix(0.55, 1.0, edge) * (0.74 + 0.4 * tone + 0.16 * grain);`;
+  const shingle = `float b = vB.y / 0.3; float id = floor(b); float u = vB.z / 0.55 + mod(id, 2.0) * 0.5;
+    float tone = texture2D(uNoise, vec2(floor(u) * 0.173, id * 0.231)).a;
+    diffuseColor.rgb *= mix(0.6, 1.0, smoothstep(0.0, 0.3, fract(b))) * (0.7 + 0.6 * tone);`;
+  const wall = siding(0xe9dfca, boards, 'board1');
+  const wood = siding(0x9c4a34, boards, 'board1');
+  const roof = siding(0x6a4a3e, shingle, 'shingle1');
+  const trim = new THREE.MeshLambertMaterial({ color: 0xf1ebdd });
+  const dark = new THREE.MeshLambertMaterial({ color: 0x2a211c });
   const barn = (x, z, w, d, h, wallMat, rot) => {
     const b = new THREE.Group();
     const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
@@ -333,6 +339,13 @@ function makeBuildings() {
     r.position.y = h;
     r.castShadow = true;
     b.add(r);
+    // 手前（カメラの側＝-z）の妻に、白い枠の大扉と小窓
+    const face = (cx, cy, cw, ch, mat, out) => { const f = new THREE.Mesh(new THREE.BoxGeometry(cw, ch, 0.12), mat); f.position.set(cx, cy, -d / 2 - out); b.add(f); };
+    face(0, h * 0.31, w * 0.34, h * 0.62, trim, 0.03);
+    face(0, h * 0.29, w * 0.29, h * 0.56, dark, 0.07);
+    face(0, h + w * 0.1, w * 0.13, w * 0.12, trim, 0.52);
+    face(0, h + w * 0.1, w * 0.09, w * 0.08, dark, 0.56);
+    for (const k of [-1, 1]) { face(k * w * 0.34, h * 0.55, w * 0.13, h * 0.2, trim, 0.03); face(k * w * 0.34, h * 0.55, w * 0.1, h * 0.15, dark, 0.07); }
     b.position.set(x, 0, z);
     b.rotation.y = rot;
     group.add(b);
@@ -340,6 +353,7 @@ function makeBuildings() {
   barn(14, 50, 12, 22, 6, wood, 0.25);
   barn(-4, 58, 9, 12, 5, wall, -0.1);
   barn(30, 62, 8, 8, 9, wood, 0.4);    // サイロ代わりの塔
+  mergeStatic(group);   // 枠と扉を 1 つに（板壁と屋根はシェーダ付きなので残る）
   return group;
 }
 
@@ -350,31 +364,54 @@ function makeBuildings() {
  */
 export function createPasture(canvas, labelLayer) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
+  setupRenderer(renderer);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  const handheld = isHandheld();
+  const autoRes = makeAutoRes(renderer, { max: 1.5 });
 
   const rand = seededRandom(20260);
   const noise = valueNoise(7);
   const uniforms = { uTime: { value: 0 } };
 
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(0xd6eaf4, 70, 460);
-  scene.add(makeSky());
-
-  // 光源の強さは物理量（r155 以降）。× π して旧来の明るさに合わせる。
-  scene.add(new THREE.HemisphereLight(0xe4f2ff, 0x6a8a4a, 1.1 * Math.PI));
-  const sun = new THREE.DirectionalLight(0xfff0d6, 1.05 * Math.PI);
+  scene.fog = new THREE.Fog(0xd3e4ee, 70, 460);
   // 太陽はカメラの背後の右上。奥に置くと見えている面が全部陰になり、
   // 鹿毛や黒鹿毛の馬が黒い影絵になった。
-  sun.position.set(-16, 30, -22);
-  sun.target.position.set(0, 0, 6);
+  const sunDir = new THREE.Vector3(-16, 30, -28).normalize();
+  const dome = makeSkyDome({ top: 0x2f74c8, mid: 0x86b9e6, bottom: 0xdbe9f2, sunDir, sunColor: 0xfff0d6, cover: 0.56, hills: 0.05, hillColor: 0x64879a, seed: 0.31 });
+  scene.add(dome);
+  const env = makeEnvUniforms();
+  env.uSunDir.value.copy(sunDir);
+  const envRT = skyEnvironment(renderer, dome, 0x55803a);
+  if (envRT) { scene.environment = envRT.texture; scene.environmentIntensity = 0.55; }
+
+  // 光源の強さは物理量（r155 以降）。× π して旧来の明るさに合わせる。
+  scene.add(new THREE.HemisphereLight(0xd6e7f8, 0x64743e, 0.78 * Math.PI));
+  const sun = new THREE.DirectionalLight(0xffeed2, 1.12 * Math.PI);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(1024, 1024);
-  Object.assign(sun.shadow.camera, { left: -24, right: 24, top: 24, bottom: -24, near: 1, far: 120 });
-  sun.shadow.bias = -0.0008;
-  sun.shadow.normalBias = 0.03;
+  sun.shadow.mapSize.setScalar(handheld ? 1024 : 2048);
+  Object.assign(sun.shadow.camera, { near: 1, far: 120 });
+  sun.shadow.bias = -0.0006;
+  sun.shadow.normalBias = 0.025;
+  sun.shadow.intensity = 0.92;
   scene.add(sun, sun.target);
+  /** 影の布の範囲。馬の詳細では 1 頭の周りだけに絞って、脚や鞍の影をくっきり出す。 */
+  const shadowBox = (r, x, z) => {
+    Object.assign(sun.shadow.camera, { left: -r, right: r, top: r, bottom: -r });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.target.position.set(x, 0, z);
+    sun.position.copy(sun.target.position).addScaledVector(sunDir, 46);
+  };
+  shadowBox(24, 0, 6);
+  // 馬の足もとの陰（腹の下の暗がり）
+  const shade = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 20).rotateX(-Math.PI / 2), softShade(0.42), 24);
+  shade.count = 0;
+  shade.frustumCulled = false;
+  shade.renderOrder = 1;
+  scene.add(shade);
+  const shM = new THREE.Matrix4(), shQ = new THREE.Quaternion(), shUp = new THREE.Vector3(0, 1, 0), shS = new THREE.Vector3(), shP = new THREE.Vector3();
+  const putShade = (i, g) => shade.setMatrixAt(i, shM.compose(shP.set(g.position.x, 0.03, g.position.z), shQ.setFromAxisAngle(shUp, g.rotation.y), shS.set(0.7 * g.scale.x, 1, 1.45 * g.scale.x)));
 
   scene.add(makeGround(noise));
   scene.add(makeGrass(rand, uniforms));
@@ -394,24 +431,9 @@ export function createPasture(canvas, labelLayer) {
     const side = i % 2 ? 1 : -1;
     spots.push([side * (22 + rand() * 18), -6 + rand() * 24, 0.9 + rand() * 0.6]);
   }
-  scene.add(makeTrees(rand, spots));
+  scene.add(makeTrees(rand, spots, env));
   scene.add(makeTreeline(rand, noise));
   scene.add(makeBuildings());
-
-  // 雲
-  const clouds = [];
-  for (let i = 0; i < 9; i++) {
-    const mat = new THREE.SpriteMaterial({
-      map: cloudTexture(rand), transparent: true, depthWrite: false, fog: false, opacity: 0.92,
-    });
-    const sp = new THREE.Sprite(mat);
-    const w = 90 + rand() * 90;
-    sp.scale.set(w, w * 0.42, 1);
-    sp.position.set(-320 + rand() * 640, 70 + rand() * 90, 330 + rand() * 160);
-    sp.userData.speed = 1.2 + rand() * 1.6;
-    scene.add(sp);
-    clouds.push(sp);
-  }
 
   const camera = new THREE.PerspectiveCamera(42, 1, 0.3, 2000);
   camera.position.copy(CAM_POS);
@@ -442,7 +464,7 @@ export function createPasture(canvas, labelLayer) {
   function clearHorses() {
     for (const h of horses) {
       scene.remove(h.model.group);
-      h.model.group.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose?.(); } });
+      disposeModel(h.model);
       h.label?.remove();
     }
     horses = [];
@@ -459,8 +481,8 @@ export function createPasture(canvas, labelLayer) {
     setHorses.key = key;
     clearHorses();
     list.forEach((info, i) => {
-      const model = makeHorse({ id: info.id, coat: info.coat, bare: true, scale: foalScale(info.age) });
-      model.group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+      const model = makeHorse({ id: info.id, coat: info.coat, marks: info.marks ?? null, bare: true, scale: foalScale(info.age) });
+      model.batch = batchHorse(model);
       model.group.visible = !portrait;
       scene.add(model.group);
       const hr = seededRandom(info.id * 7919 + 13);
@@ -497,19 +519,18 @@ export function createPasture(canvas, labelLayer) {
   }
   setHorses.key = '';
 
-  const disposeModel = (m) => m.group.traverse((o) => {
-    if (o.isMesh) { o.geometry.dispose(); o.material.dispose?.(); }
-  });
+  // 馬の形は全頭で使い回している（horse3d.js）。捨てるのは材質だけ。
+  const disposeModel = (m) => { m.batch.dispose(); disposeHorse(m.group); };
 
   /**
    * 馬の詳細の見せ場。1 頭だけを鞍付きで柵の手前に立たせ、ほかの馬は隠す。
    * 別の WebGL を作らずにこの放牧地をそのまま使う（落とし穴 23）。
    * 遠景は霧を濃くしてぼかし、馬を浮き立たせる。
-   * @param {{id:number, coat:string, age?:number, tack?:boolean}|null} info null で放牧地に戻す。
+   * @param {{id:number, coat:string, marks?:object|null, age?:number, tack?:boolean}|null} info null で放牧地に戻す。
    *   tack は現役の競走馬だけ（繁殖牝馬に鞍は置かない）
    */
   function setPortrait(info) {
-    const key = info ? `${info.id}:${info.coat}:${info.age ?? 3}:${info.tack ? 1 : 0}` : '';
+    const key = info ? `${info.id}:${info.coat}:${info.age ?? 3}:${info.tack ? 1 : 0}:${JSON.stringify(info.gear ?? null)}` : '';
     if ((portrait?.key ?? '') === key) return;
     if (portrait) {
       scene.remove(portrait.model.group);
@@ -520,17 +541,21 @@ export function createPasture(canvas, labelLayer) {
     if (!info) {
       scene.fog.near = 70;
       scene.fog.far = 460;
+      shadowBox(24, 0, 6);
       return;
     }
     const young = (info.age ?? 3) < 2;
-    const model = makeHorse({ id: info.id, coat: info.coat, bare: true, tack: !!info.tack && !young, scale: foalScale(info.age) });
-    model.group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+    // 馬具は鞍を付けた現役の競走馬だけ（放牧中の馬にメンコは付けない）
+    const model = makeHorse({ id: info.id, coat: info.coat, marks: info.marks ?? null, bare: true, tack: !!info.tack && !young, gear: info.tack && !young ? info.gear ?? null : null, scale: foalScale(info.age) });
+    // 顔を大きく見せるので、目の角膜（クリアコート）は元の材質のまま残す
+    model.batch = batchHorse(model, { keepPhysical: true });
     model.group.position.copy(PORTRAIT_POS);
     model.group.rotation.y = yawForZForward(PORTRAIT_HEADING);
     scene.add(model.group);
     portrait = { key, model };
     scene.fog.near = 14;
     scene.fog.far = 150;
+    shadowBox(3.4, PORTRAIT_POS.x, PORTRAIT_POS.z);
     model.update(0, 0, 0, { t: time, graze: 0 });
     if (!running) renderStill();
   }
@@ -621,12 +646,18 @@ export function createPasture(canvas, labelLayer) {
 
   // ---------------------------------------------------------------- 描画
   let raf = 0;
+  let frameNo = 0;
   let running = false;
   let last = 0;
   let time = 0;
   let shiftPx = 0;
   let shiftPy = 0;
   let disposed = false;
+  // 馬の詳細の見せ方（'body' 全身・'face' 顔）と、寄せる途中のカメラ。
+  let portraitView = 'body';
+  let camEased = false;
+  const camNow = new THREE.Vector3(), lookNow = new THREE.Vector3();
+  const camWant = new THREE.Vector3(), lookWant = new THREE.Vector3();
 
   function resize() {
     width = canvas.clientWidth || window.innerWidth;
@@ -649,17 +680,41 @@ export function createPasture(canvas, labelLayer) {
     camera.updateProjectionMatrix();
   }
 
-  /** カメラはゆっくり漂わせる（止まった絵に見えないように）。 */
-  function placeCamera() {
+  /**
+   * カメラはゆっくり漂わせる（止まった絵に見えないように）。
+   * 馬の詳細では「全身」と「顔」を切り替えられる。顔は馬の組の左前から、頭の組の顔の中ほどを見る
+   * （頭は首と一緒に揺れるので、毎コマ頭の位置から求める）。切り替えは滑らかに寄せる。
+   */
+  function placeCamera(dt = 0) {
     if (portrait) {
-      camera.position.set(
-        PORTRAIT_CAM.x + Math.sin(time * 0.2) * 0.25,
-        PORTRAIT_CAM.y + Math.sin(time * 0.13) * 0.04,
-        PORTRAIT_CAM.z,
-      );
-      camera.lookAt(PORTRAIT_LOOK);
+      if (portraitView === 'face' && portrait.model.head) {
+        portrait.model.group.updateMatrixWorld(true);
+        camWant.set(-1.3 + Math.sin(time * 0.2) * 0.05, 1.9, 3.3);
+        portrait.model.group.localToWorld(camWant);
+        lookWant.set(0, -0.08, 0.22);
+        portrait.model.head.localToWorld(lookWant);
+      } else {
+        camWant.set(
+          PORTRAIT_CAM.x + Math.sin(time * 0.2) * 0.25,
+          PORTRAIT_CAM.y + Math.sin(time * 0.13) * 0.04,
+          PORTRAIT_CAM.z,
+        );
+        lookWant.copy(PORTRAIT_LOOK);
+      }
+      if (!camEased || dt <= 0) {
+        camNow.copy(camWant);
+        lookNow.copy(lookWant);
+        camEased = true;
+      } else {
+        const k = 1 - Math.exp(-dt * 4);
+        camNow.lerp(camWant, k);
+        lookNow.lerp(lookWant, k);
+      }
+      camera.position.copy(camNow);
+      camera.lookAt(lookNow);
       return;
     }
+    camEased = false;
     camera.position.set(
       CAM_POS.x + Math.sin(time * 0.045) * 1.6,
       CAM_POS.y + Math.sin(time * 0.07) * 0.12,
@@ -668,39 +723,63 @@ export function createPasture(canvas, labelLayer) {
     camera.lookAt(CAM_LOOK);
   }
 
+  function placeShade() {
+    const list = portrait ? [portrait.model.group] : horses.map((h) => h.model.group);
+    shade.count = Math.min(24, list.length);
+    for (let i = 0; i < shade.count; i++) putShade(i, list[i]);
+    shade.instanceMatrix.needsUpdate = true;
+  }
+
+  function paint() {
+    placeShade();
+    dome.position.copy(camera.position);
+    dome.userData.uniforms.uT.value = time * 1.6;
+    renderer.render(scene, camera);
+  }
+
   /** 止まっているときに 1 枚だけ描き直す。 */
   function renderStill() {
+    renderer.shadowMap.needsUpdate = true;
     placeCamera();
-    renderer.render(scene, camera);
+    paint();
   }
 
   function frame() {
     if (!running || disposed) return;
     const nowMs = performance.now();
-    let dt = (nowMs - last) / 1000;
+    const rawDt = (nowMs - last) / 1000;
+    // 背景なので 60 コマ/秒で足りる（120Hz の端末で倍描くと、ホームに居るだけで電池が減る）
+    if (rawDt < 0.0125) { raf = requestAnimationFrame(frame); return; }
     last = nowMs;
-    if (dt > 0.1) dt = 0.1;
+    const dt = Math.min(0.1, rawDt);
     time += dt;
     uniforms.uTime.value = time;
-    placeCamera();
+    // 馬を動かしてからカメラを置く（顔のアップは頭の位置から求めるので、遅れると揺れて見える）。
     if (portrait) portrait.model.update(0, 0, 0, { t: time, graze: 0 });
     else for (const h of horses) stepHorse(h, dt, time);
-    for (const c of clouds) {
-      c.position.x -= c.userData.speed * dt;
-      if (c.position.x < -380) c.position.x = 380;
-    }
-    renderer.render(scene, camera);
+    placeCamera(dt);
+    autoRes.frame(rawDt);
+    // 歩くだけの馬の影は 2 コマに 1 回描き直せば足りる（影の布に描くのは、この場面の描画の 3 割）
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = (frameNo++ & 1) === 0;
+    paint();
     placeLabels();
     raf = requestAnimationFrame(frame);
   }
 
   resize();
   // 最初の 1 枚は止まった状態でも描いておく（start 前に見えても黒くならないように）。
-  renderer.render(scene, camera);
+  paint();
 
   return {
     setHorses,
     setPortrait,
+    /** 馬の詳細の見せ方：'body'（全身）か 'face'（顔のアップ）。 */
+    setPortraitView(mode) {
+      if (mode === portraitView) return;
+      portraitView = mode;
+      if (!running) renderStill();
+    },
     resize,
     /** 見せたい中心を (px, py) だけずらす。正の py で絵が上へ寄る。 */
     setShift(px, py = 0) {
@@ -730,13 +809,17 @@ export function createPasture(canvas, labelLayer) {
       cancelAnimationFrame(raf);
       clearHorses();
       scene.traverse((o) => {
-        if (o.geometry) o.geometry.dispose();
-        if (o.material) {
-          if (o.material.map) o.material.map.dispose();
-          o.material.dispose();
+        if (o.geometry && !o.geometry.userData?.shared) o.geometry.dispose();
+        // 耳は外と内で材質が 2 つ（配列）。
+        for (const m of [o.material].flat()) {
+          if (!m) continue;
+          m.map?.dispose();
+          m.dispose();
         }
       });
+      envRT?.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
     },
   };
 }
