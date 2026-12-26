@@ -364,7 +364,7 @@ function buildStand(track, parent, rng = Math.random, time = { value: 0 }) {
 }
 
 /** 観客 1 人：胴（肩へ広がる箱）と頭。頭は服の色を掛けない（aSkin）。 */
-function personGeometry() {
+export function personGeometry() {
   const body = new THREE.BoxGeometry(0.42, 0.62, 0.26);
   const p = body.attributes.position;
   for (let i = 0; i < p.count; i++) if (p.getY(i) < 0) p.setXYZ(i, p.getX(i) * 0.8, p.getY(i), p.getZ(i) * 0.9);

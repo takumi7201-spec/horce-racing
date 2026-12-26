@@ -127,9 +127,10 @@ const plainStandard = (m) => m?.isMeshStandardMaterial && !m.transparent && !Obj
 /**
  * makeHorse の返り値をまとめる。関節の組（骨）はそのまま残り、h.update() の動きがそのまま効く。
  * @returns {{meshes:THREE.SkinnedMesh[], showRider:(on:boolean)=>void, withParts:(fn:()=>any)=>any, dispose:()=>void}}
+ *   skip はまとめない組（カードの騎手。姿勢の点を動かすたびに作り直すので）。
  *   withParts は元の部品を一時的に戻して fn を呼ぶ（エフェクトが体の表面の点を拾うため。落とし穴 112）。
  */
-export function batchHorse(h, { castShadow = true, keepPhysical = false } = {}) {
+export function batchHorse(h, { castShadow = true, keepPhysical = false, skip = null } = {}) {
   const root = h.group;
   root.updateMatrixWorld(true);
   const bones = [];
@@ -146,7 +147,8 @@ export function batchHorse(h, { castShadow = true, keepPhysical = false } = {}) 
   const groups = new Map();   // 布（無しは null）→ 頂点の並び
   const parts = [];
   const list = [];
-  root.traverse((o) => { if (o.isMesh && o.visible && o.name !== 'reins') list.push(o); });
+  const walk = (o) => { if (o === skip) return; if (o.isMesh && o.visible && o.name !== 'reins') list.push(o); for (const c of o.children) walk(c); };
+  walk(root);
   // 目・頭絡・銜など、離れると 1〜2 画素にしかならない部品は並びの後ろへ置く。遠い馬は手前の分だけ描けば（drawRange）、三角形が半分で済む
   const fine = (o) => {
     const m = [o.material].flat()[0];

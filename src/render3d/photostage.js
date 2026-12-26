@@ -4,8 +4,9 @@
 // 背景は暗い内馬場、脚の運びもたまたまの 1 コマになった。ここでは直線の一部・ラチ・
 // ゴール板・観客の入ったスタンドだけを置き、馬の位置と脚の位相（完歩のどこか）を選んで撮る。
 //
-// 背景と馬を別々に描いて返す（background・subject）。画面側で背景だけをぼかす・流すと、
-// 被写界深度と流し撮りの感じが出る（three.js に後処理を足さずに済む）。
+// 背景と馬を別々に描いて返す（background・subject）。背景は奥行きに合わせてレンズのようにぼかす（makeLens）：
+// 馬の足もとの芝は葉まで見え、奥のラチ・スタンドほど大きくぼける。止めた 1 枚なので、観戦では重い後処理を使える。
+// 地面・空・毛の材質は観戦・放牧地と同じ部品（look.js・horsebatch.js。落とし穴 154）。
 //
 // 馬の右手が内（左回りの直線、ゴール板は内ラチ側）。馬は +z へ走る。スタンドは -x 側。
 
@@ -14,6 +15,8 @@ import { createFx3d } from './skillfx.js';
 import { makeHorse, makeShadowPatch, disposeHorse, STRIDE } from './horse3d.js';
 import { makeWind } from './wind.js';
 import { riderPointPos } from './jockey3d.js';
+import { batchHorse } from './horsebatch.js';
+import { setupRenderer, groundMaterial, makeEnvUniforms, makeSkyDome, skyEnvironment, crownGeometry, leafMaterial } from './look.js';
 
 const INNER_X = 3.4;      // 内ラチ（馬の左手）
 const OUTER_X = -24;      // 外ラチ
@@ -23,49 +26,6 @@ const STAND_X = -32;      // スタンドの手前の縁
 function seeded(seed) {
   let s = seed >>> 0 || 1;
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
-}
-
-/** 芝の刈り込みの縞。進行方向に沿った縞だと速さが出る。 */
-function turfTexture() {
-  const c = document.createElement('canvas');
-  c.width = 256; c.height = 256;
-  const g = c.getContext('2d');
-  for (let i = 0; i < 8; i++) {
-    g.fillStyle = i % 2 ? '#3f9a45' : '#4daa52';
-    g.fillRect(0, i * 32, 256, 32);
-  }
-  // 芝目のむら
-  const rnd = seeded(7);
-  for (let i = 0; i < 2600; i++) {
-    g.fillStyle = rnd() < 0.5 ? '#ffffff10' : '#00000012';
-    g.fillRect(rnd() * 256, rnd() * 256, 1 + rnd() * 2, 1);
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
-
-/** ダート。砂の地に、ハローを掛けた筋と蹄の跡。 */
-function dirtTexture() {
-  const c = document.createElement('canvas');
-  c.width = 256; c.height = 256;
-  const g = c.getContext('2d');
-  g.fillStyle = '#b8a890';
-  g.fillRect(0, 0, 256, 256);
-  const rnd = seeded(11);
-  for (let i = 0; i < 40; i++) {
-    g.fillStyle = rnd() < 0.5 ? '#a8987e' : '#c6b8a0';
-    g.fillRect(rnd() * 256, 0, 1 + rnd() * 3, 256);
-  }
-  for (let i = 0; i < 3000; i++) {
-    g.fillStyle = rnd() < 0.5 ? '#8f806a' : '#d8ccb6';
-    g.fillRect(rnd() * 256, rnd() * 256, 1 + rnd() * 2, 1 + rnd() * 2);
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
 }
 
 /** 砂煙（ダートで蹴り上げた砂）。柔らかい丸を重ねる。 */
@@ -96,70 +56,170 @@ function dust(rnd) {
   return g;
 }
 
-/** 観客席。段ごとに人（頭と服の色）を並べる。奥ほど影で暗い。 */
+/**
+ * 観客席。段ごとに人（頭と上着）を並べる。奥ほど屋根の影で暗い。
+ * 服は黒・紺・灰・白が多く、赤や黄はたまに（原色を同じだけ混ぜたら、ぼかしたときに飴玉を並べた壁に見えた）。
+ */
 function crowdTexture() {
   const c = document.createElement('canvas');
-  c.width = 2048; c.height = 512;
+  c.width = 2048; c.height = 1024;
   const g = c.getContext('2d');
-  g.fillStyle = '#5d6168';
-  g.fillRect(0, 0, 2048, 512);
+  g.fillStyle = '#4c5056';
+  g.fillRect(0, 0, 2048, 1024);
   const rnd = seeded(31);
-  const shirts = ['#f2f2ee', '#d8443a', '#2f5fb3', '#f0c419', '#3c3c3c', '#8bb8e8', '#e88aa8', '#5aa05a', '#ffffff', '#20283a'];
-  const rows = 16;
-  for (let r = 0; r < rows; r++) {
-    const y = 512 - (r + 1) * (512 / rows);
-    const dark = 0.55 + 0.45 * (1 - r / rows);
-    g.fillStyle = `rgba(40,42,46,${1 - dark * 0.6})`;
-    g.fillRect(0, y + 22, 2048, 10);
-    for (let x = 4; x < 2048; x += 9 + rnd() * 5) {
-      if (rnd() < 0.08) continue;
-      g.globalAlpha = dark;
-      g.fillStyle = shirts[Math.floor(rnd() * shirts.length)];
-      g.fillRect(x, y + 10, 7, 14);
-      g.fillStyle = rnd() < 0.8 ? '#2a1e18' : '#c9b49a';
-      g.beginPath(); g.arc(x + 3.5, y + 7, 3.4, 0, Math.PI * 2); g.fill();
-      // 手を挙げている人（旗・タオル）
-      if (rnd() < 0.05) { g.fillStyle = shirts[Math.floor(rnd() * shirts.length)]; g.fillRect(x + 6, y - 6, 3, 12); }
+  const plain = ['#23262d', '#2f3542', '#4a4f58', '#6b6f76', '#d9d9d4', '#f0efe9', '#3a4a66', '#8a8378', '#5a4a40', '#a9b4c0', '#1c1f26', '#c4b8a4'];
+  const vivid = ['#c23a34', '#2f5fb3', '#e0b83a', '#4c8a56', '#d98aa0', '#7fb0dc', '#e07b3a'];
+  const cloth = () => (rnd() < 0.8 ? plain[Math.floor(rnd() * plain.length)] : vivid[Math.floor(rnd() * vivid.length)]);
+  const rows = 30, H = 1024 / rows;
+  for (let r = rows - 1; r >= 0; r--) {
+    const y = 1024 - (r + 1) * H;
+    // 段の蹴込みと椅子の背
+    g.fillStyle = r % 2 ? '#565b62' : '#61666d';
+    g.fillRect(0, y + H * 0.7, 2048, H * 0.3);
+    const shade = 1 - 0.5 * (r / rows);
+    for (let x = rnd() * 8; x < 2048; x += 9.5 + rnd() * 3.5) {
+      if (rnd() < 0.07) continue;
+      const lift = rnd() * 4;
+      g.fillStyle = cloth();
+      g.beginPath(); g.ellipse(x + 5, y + 24 - lift, 5, 10, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = rnd() < 0.7 ? '#241a15' : rnd() < 0.5 ? '#ccb08e' : cloth();
+      g.beginPath(); g.arc(x + 5, y + 11 - lift, 3.9, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#d3a888';
+      g.beginPath(); g.arc(x + 5, y + 12.6 - lift, 2.7, 0, Math.PI * 2); g.fill();
+      // 手を挙げている人（旗・新聞）
+      if (rnd() < 0.05) { g.fillStyle = rnd() < 0.5 ? '#ecebe4' : cloth(); g.fillRect(x + 7, y - 3 - lift, 5, 9); }
     }
+    g.fillStyle = `rgba(20,24,32,${1 - shade})`;
+    g.fillRect(0, y, 2048, H);
   }
-  g.globalAlpha = 1;
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 4;
   return t;
 }
 
-/** 空。上は青、地平は夕日の金色。 */
-/** 背景の種類。sunset は夕日のスタンド、desert は昼の砂漠の競馬場（霞んだ空と砂の内馬場、木立なし）。 */
+/**
+ * 背景の種類。sunset は夕日のスタンド、desert は昼の砂漠の競馬場（霞んだ空と砂の内馬場、木立なし）。
+ * 空の色は look.js の makeSkyDome の値、sun・hemi は日差しと空の光の強さ、dark は影の濃さ、low は日の高さの下限（曇りは影を落とさない）。
+ */
+const OVERCAST = { top: 0x8a97a4, mid: 0xaab5be, bottom: 0xd2d8dc, sunColor: 0xfff6ea, cover: 0.86, cloud: 0xe6eaed, cloudShade: 0x929da8, glow: 0.1, sun: 0.62, hemi: 0.98, dark: 0.55, infield: [0x2a4319, 0x6f8c42, 0x8d9150], trees: true, stand: true };
 const BACKDROPS = {
-  sunset: { top: [0.30, 0.52, 0.86], horizon: [1.0, 0.80, 0.52], glow: 0.9, infield: 0x3f8a3a, trees: true, stand: true },
-  desert: { top: [0.56, 0.66, 0.80], horizon: [0.90, 0.88, 0.84], glow: 0.25, infield: 0xcdb58c, trees: false, stand: false, apron: 0xd8c39c },
+  sunset: { top: 0x3d78c8, mid: 0xa3c0de, bottom: 0xffd29a, sunColor: 0xffd49a, cover: 0.5, cloud: 0xfff0dc, cloudShade: 0xc4a094, glow: 1.4, sun: 1.5, hemi: 0.6, dark: 0.85, infield: [0x2a4319, 0x6f8c42, 0x8d9150], trees: true, stand: true },
+  desert: { top: 0x7f9cc0, mid: 0xb7c4d0, bottom: 0xe6dfd2, sunColor: 0xfff0d4, cover: 0.3, cloud: 0xf2efe8, cloudShade: 0xc2bcb0, glow: 0.5, hillColor: 0xb8a68c, sun: 1.35, hemi: 0.72, dark: 0.85, infield: [0xa88c62, 0xcdb58c, 0xb59a6e], sand: true, trees: false, stand: false, apron: 0xd8c39c },
   // 10 月のパリ（1999 年の凱旋門賞は重馬場の曇天）。夕日の金色を落とし、白っぽい空と濃い芝。
-  paris: { top: [0.50, 0.58, 0.68], horizon: [0.86, 0.87, 0.86], glow: 0.12, infield: 0x356f34, trees: true, stand: true },
+  paris: OVERCAST,
   // 曇りの昼（写真に合わせる。2020 年の安田記念は稍重の曇天）
-  cloudy: { top: [0.50, 0.58, 0.68], horizon: [0.86, 0.87, 0.86], glow: 0.12, infield: 0x356f34, trees: true, stand: true },
+  cloudy: OVERCAST,
   // 晴れた昼の競馬場（ダイワスカーレットの返し馬の写真、2008 年秋の東京）。
-  day: { top: [0.42, 0.6, 0.86], horizon: [0.88, 0.9, 0.92], glow: 0.18, infield: 0x3f8a3a, trees: true, stand: true },
+  day: { top: 0x2f74c8, mid: 0x86b9e6, bottom: 0xdbe9f2, sunColor: 0xfff0d6, cover: 0.5, glow: 0.8, sun: 1.35, hemi: 0.74, dark: 0.85, infield: [0x2a4319, 0x6f8c42, 0x8d9150], trees: true, stand: true },
   // 夏の昼の広い競馬場（1973 年のベルモントS の写真）。カメラの向こうはスタンドではなく、外の芝コースと白いラチ、生け垣と高い木立。霞んだ空。
-  park: { top: [0.58, 0.68, 0.8], horizon: [0.88, 0.9, 0.9], glow: 0.1, infield: 0x3f8a3a, trees: false, stand: false, apron: 0x4c8a3c, park: true },
+  park: { top: 0x7ea2cc, mid: 0xb2c8da, bottom: 0xe2e8ea, sunColor: 0xfff2da, cover: 0.42, cloudShade: 0xb4bec8, glow: 0.4, sun: 1.3, hemi: 0.78, dark: 0.85, infield: [0x2a4319, 0x6f8c42, 0x8d9150], trees: false, stand: false, apron: 0x4c8a3c, park: true },
 };
+/** 走路の色（観戦の track.js の COLORS と同じ。葉の間・葉先・日焼け／湿った窪み・乾いた粒・白く乾いた所）。 */
+const TURF = [0x2f4f1c, 0x86a84c, 0x9ca558];
+const DIRT = [0x614a33, 0xa78965, 0xbda584];
 
-function skyDome(sunDir, B = BACKDROPS.sunset) {
-  const geo = new THREE.SphereGeometry(900, 32, 16);
+// ---------------------------------------------------------------- レンズ（被写界深度）
+
+/**
+ * 背景を奥行きに合わせてぼかす。1 度だけ描く絵なので、画素ごとに 60 点を集める（レンズの丸いぼけ。明るい所は丸い玉になる）。
+ * 以前は 2D の canvas で背景全体を同じ強さにぼかしていて、馬の足もとの芝まで溶け、馬が緑の紙の前に浮いて見えた。
+ */
+function makeLens(renderer) {
+  const half = !!renderer.extensions.get('EXT_color_buffer_float') || !!renderer.extensions.get('EXT_color_buffer_half_float');
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: half ? THREE.HalfFloatType : THREE.UnsignedByteType, samples: 4, depthTexture: new THREE.DepthTexture(4, 4) });
   const mat = new THREE.ShaderMaterial({
-    side: THREE.BackSide, depthWrite: false,
-    uniforms: { sun: { value: sunDir.clone().normalize() }, top: { value: new THREE.Vector3(...B.top) }, horizon: { value: new THREE.Vector3(...B.horizon) }, glow: { value: B.glow } },
-    vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-    fragmentShader: `varying vec3 vDir; uniform vec3 sun; uniform vec3 top; uniform vec3 horizon; uniform float glow;
-      void main(){
-        float h = clamp(vDir.y, -0.1, 1.0);
-        vec3 col = mix(horizon, top, pow(max(h, 0.0), 0.55));
-        float s = max(dot(vDir, sun), 0.0);
-        col += vec3(1.0, 0.86, 0.55) * pow(s, 18.0) * glow + vec3(1.0, 0.95, 0.8) * pow(s, 400.0) * 3.0 * glow;
-        gl_FragColor = vec4(col, 1.0);
+    depthTest: false, depthWrite: false,
+    uniforms: { tC: { value: rt.texture }, tD: { value: rt.depthTexture }, uPx: { value: new THREE.Vector2() }, uNF: { value: new THREE.Vector2() }, uF: { value: 10 }, uR: { value: 9 } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `
+      varying vec2 vUv;
+      uniform sampler2D tC, tD; uniform vec2 uPx, uNF; uniform float uF, uR;
+      #include <common>
+      float dist(vec2 uv) { float z = texture2D(tD, uv).x * 2.0 - 1.0; return 2.0 * uNF.x * uNF.y / (uNF.y + uNF.x - z * (uNF.y - uNF.x)); }
+      // ぼけの半径（画素）。ピントの距離 uF から離れるほど大きい（薄いレンズの式）
+      float coc(float d) { return min(uR * 1.8, uR * abs(d - uF) / d); }
+      void main() {
+        float d0 = dist(vUv), r0 = coc(d0);
+        vec3 sum = texture2D(tC, vUv).rgb; float w = 1.0;
+        float R = max(r0, uR);
+        for (int i = 1; i < 60; i++) {
+          float a = float(i) * 2.39996323, r = sqrt(float(i) / 60.0) * R;
+          vec2 uv = vUv + vec2(cos(a), sin(a)) * r * uPx;
+          float d = dist(uv), c = coc(d);
+          // 奥の点は、手前のくっきりした物の上へにじませない
+          if (d > d0) c = min(c, r0 * 1.2);
+          float k = smoothstep(r - 1.0, r + 1.0, c) ;
+          vec3 s = texture2D(tC, uv).rgb;
+          k *= 1.0 + 1.5 * smoothstep(1.0, 2.5, max(s.r, max(s.g, s.b)));
+          sum += s * k; w += k;
+        }
+        gl_FragColor = vec4(sum / w, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }`,
   });
-  return new THREE.Mesh(geo, mat);
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+  quad.frustumCulled = false;
+  const scene = new THREE.Scene();
+  scene.add(quad);
+  const cam = new THREE.Camera();
+  return (st, w, h) => {
+    if (rt.width !== w || rt.height !== h) rt.setSize(w, h);
+    const u = mat.uniforms;
+    u.uPx.value.set(1 / w, 1 / h);
+    u.uNF.value.set(st.camera.near, st.camera.far);
+    // ピントは主役の馬の胴（カメラの向きに測った距離）
+    const f = new THREE.Vector3(0, 1.2, 0).applyMatrix4(st.camera.matrixWorldInverse);
+    u.uF.value = Math.max(1, -f.z);
+    u.uR.value = 11 * (h / 626);
+    renderer.setRenderTarget(rt);
+    renderer.render(st.scene, st.camera);
+    renderer.setRenderTarget(null);
+    renderer.render(scene, cam);
+  };
+}
+
+// 描画器ごとに持つもの（レンズと、空の映り込みの布）。描画器は失われると作り直される（cardart.js の artRenderer）ので、描画器を鍵にする。
+const kits = new WeakMap();
+function kitOf(renderer) {
+  let k = kits.get(renderer);
+  if (!k) {
+    setupRenderer(renderer);
+    kits.set(renderer, k = { lens: makeLens(renderer), env: new Map() });
+  }
+  return k;
+}
+/** 空の映り込み（毛の艶・ヘルメット・革）。背景の種類と日の向きが同じなら使い回す。 */
+function useEnv(renderer, st) {
+  const { env } = kitOf(renderer);
+  if (!env.has(st.envKey)) {
+    if (env.size > 12) { for (const t of env.values()) t?.dispose(); env.clear(); }
+    env.set(st.envKey, skyEnvironment(renderer, st.sky, st.envGround));
+  }
+  const rt = env.get(st.envKey);
+  st.scene.environment = rt?.texture ?? null;
+  st.scene.environmentIntensity = 0.55;
+}
+
+/** 馬の層（透明の地）。ここで影の布も描く。 */
+function renderSubject(renderer, st) {
+  useEnv(renderer, st);
+  st.subject.visible = true;
+  st.bg.visible = false;
+  renderer.shadowMap.autoUpdate = true;
+  renderer.setClearColor(0x000000, 0);
+  renderer.render(st.scene, st.camera);
+}
+/** 背景の層。馬は隠すが、影の布は直前の馬の層で描いたものを使う（馬の無い地面に、馬の影だけが落ちる）。renderSubject の後に呼ぶ。 */
+function renderBackground(renderer, st, w, h) {
+  st.subject.visible = false;
+  st.bg.visible = true;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.setClearColor(0x000000, 1);
+  kitOf(renderer).lens(st, w, h);
+  renderer.shadowMap.autoUpdate = true;
+  st.subject.visible = true;
 }
 
 function rail(x, z0, z1, mat, postMat) {
@@ -236,7 +296,7 @@ const FX_LIFE = 1e4;   // 止めた絵は消え際に入らない
 const FX_T0 = 1.2;
 function attachFx(st, fx) {
   const hero = st.models[0];
-  const f = createFx3d(fx.kind, fx.seed ?? 1, { source: hero.group, rider: hero.rider });
+  const f = hero.batch.withParts(() => createFx3d(fx.kind, fx.seed ?? 1, { source: hero.group, rider: hero.rider }));
   if (!f) return null;
   hero.group.add(f.group);
   const T = FX_T0 + (fx.time ?? 0);
@@ -287,15 +347,12 @@ function fxLayer(renderer, st, cur, w, h) {
   const hidden = st.subject.children.filter((x) => !keep.has(x) && x.visible);
   for (const x of hidden) x.visible = false;
   cur.f.group.visible = false;
-  const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
-  st.scene.overrideMaterial = white;
-  renderer.toneMapping = THREE.NoToneMapping;
+  // 形は透明の地に描いた馬の濃さ（α）で取る（骨付きの形は、白い材質へ差し替えて描くと姿勢が崩れる）
+  renderer.setClearColor(0x000000, 0);
   renderer.render(st.scene, st.camera);
-  renderer.toneMapping = tm;
-  st.scene.overrideMaterial = null;
-  white.dispose();
   for (const x of hidden) x.visible = true;
   st.bg.visible = bgVis;
+  g.clearRect(0, 0, w, h);
   g.drawImage(renderer.domElement, 0, 0, w, h);
   const md = g.getImageData(0, 0, w, h).data;
   for (let i = 0; i < d.length; i += 4) {
@@ -304,7 +361,7 @@ function fxLayer(renderer, st, cur, w, h) {
     const k = 255 / a;
     d[i] = Math.min(255, d[i] * k); d[i + 1] = Math.min(255, d[i + 1] * k); d[i + 2] = Math.min(255, d[i + 2] * k);
     // 馬の上は 0.45、ほかは 0.9 の濃さ
-    d[i + 3] = a * (0.9 - 0.45 * (md[i] / 255));
+    d[i + 3] = a * (0.9 - 0.45 * (md[i + 3] / 255));
   }
   g.putImageData(img, 0, 0);
   return c;
@@ -322,23 +379,20 @@ export function shootFinish(renderer, o) {
   const { width, height } = o;
   const { scene, camera, bg, subject, models, sunDir } = st;
   renderer.setSize(width, height, false);
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.92;
+  kitOf(renderer);
   // エフェクト（o.fx = { kind, time, seed }）は別の層で撮る。馬の層・形には入れない
   const fx = o.fx ? attachFx(st, o.fx) : null;
   if (fx) fx.f.group.visible = false;
 
-  // 背景だけ → 馬だけ（透明の地）の順に描いて、その場で読み出す（描いた直後なら preserveDrawingBuffer は要らない）。
-  subject.visible = false;
-  renderer.setClearColor(0x000000, 1);
-  renderer.render(scene, camera);
-  const background = renderer.domElement.toDataURL('image/png');
+  // 馬だけ（透明の地）→ 背景だけの順に描いて、その場で読み出す（描いた直後なら preserveDrawingBuffer は要らない）。
+  // 馬の層は毛と芝の粒で細かく、PNG だと 1 枚 400KB を超える。webp を書けない環境（Safari）では PNG が返る。
+  renderSubject(renderer, st);
+  const subjectUrl = renderer.domElement.toDataURL('image/webp', 0.94);
+  renderBackground(renderer, st, width, height);
+  const background = renderer.domElement.toDataURL('image/jpeg', 0.92);
   subject.visible = true;
   bg.visible = false;
   renderer.setClearColor(0x000000, 0);
-  // 馬だけでも地面の影は要るので、影の板は subject に入れてある。空は bg なので透明になる。
-  renderer.render(scene, camera);
-  const subjectUrl = renderer.domElement.toDataURL('image/png');
   // 馬と騎手だけの形（カードの箔押しの輪郭に使う）。影・芝の塊・風の筋まで含めると、輪郭がそれらも縁取ってしまう。
   let maskUrl = null;
   if (o.mask) {
@@ -416,6 +470,20 @@ function rigReset(m) {
   for (const [o, r] of base) o.rotation.copy(r);
 }
 
+/** 蹄と繋の頂点（球節の組の座標）。いちばん低い点を地面に着けるのに使う。 */
+function hoofPoints(fetlock) {
+  const out = [], v = new THREE.Vector3();
+  for (const c of fetlock.children) {
+    const p = c.isMesh && c.geometry?.attributes?.position;
+    if (!p) continue;
+    c.updateMatrix();
+    for (let i = 0; i < p.count; i += 2) out.push(v.fromBufferAttribute(p, i).applyMatrix4(c.matrix).clone());
+  }
+  return out;
+}
+/** 馬の組のすべての面が影を落とし、受けるようにする（騎手は作り直されるので、そのたびに）。 */
+function shadeAll(g) { g.traverse((x) => { if (x.isMesh) { x.castShadow = true; x.receiveShadow = true; } }); }
+
 function poseModel(m, ph, legPose, dx = 0, dz = 0, rig = null) {
   rigReset(m);
   m.update(((ph % 1) + 1) % 1 * STRIDE, 17, 0);
@@ -440,7 +508,9 @@ function poseModel(m, ph, legPose, dx = 0, dz = 0, rig = null) {
   m.group.position.set(dx, 0, dz);
   // 脚を伸ばした位相では 4 本とも宙に浮き、影から離れて飛んでいるように見えた。いちばん低い蹄を地面に着ける。
   m.group.updateMatrixWorld(true);
-  const low = new THREE.Box3().setFromObject(m.group).min.y;
+  const v = new THREE.Vector3();
+  let low = Infinity;
+  m.legs.forEach((L, i) => { for (const p of m.hoof[i]) low = Math.min(low, v.copy(p).applyMatrix4(L.fetlock.matrixWorld).y); });
   if (low > 0) m.group.position.y -= low;
   m.group.updateMatrixWorld(true);
   // 首や頭を動かしたら手綱を張り直す（銜の位置が変わる）
@@ -466,33 +536,43 @@ function buildStage(o) {
   scene.add(bg, subject);
 
   const B = BACKDROPS[o.backdrop] ?? BACKDROPS.sunset;
-  bg.add(skyDome(sunDir, B));
-  // 光：馬の毛色が読めるよう主光はカメラ側から（落とし穴 24）。夕日は後ろから縁を光らせる。
-  scene.add(new THREE.HemisphereLight(0xfff1dc, 0x4a6a30, 0.62 * Math.PI));
-  const key = new THREE.DirectionalLight(0xfff0dc, 0.45 * Math.PI);
+  const sunColor = new THREE.Color(B.sunColor);
+  const sky = makeSkyDome({ ...B, sunDir, seed: 0.31 });
+  bg.add(sky);
+  // 地面と木のシェーダが見る太陽と空の色
+  const env = makeEnvUniforms();
+  env.uSunDir.value.copy(sunDir);
+  env.uSkyCol.value.set(B.mid);
+  env.uSunCol.value.copy(sunColor).multiplyScalar(B.sun);
+  // 光：空の光・日差し（影を落とす）・馬の毛色が読めるようカメラ側から弱く当てる光（落とし穴 24）。
+  scene.add(new THREE.HemisphereLight(0xdfe8f4, 0x64743e, B.hemi * Math.PI));
+  const key = new THREE.DirectionalLight(0xfff4e6, 0.34 * Math.PI);
   key.position.set(...shotCamera(o).pos).add(new THREE.Vector3(0, 6, 0));
   scene.add(key);
-  // 低い日差し。前から当てれば毛艶が金色に光り、後ろからなら縁が光る。
-  const rim = new THREE.DirectionalLight(0xffcf8a, 1.9 * Math.PI);
-  rim.position.copy(sunDir).multiplyScalar(50);
-  scene.add(rim);
+  const sun = new THREE.DirectionalLight(sunColor, B.sun * Math.PI);
+  // 影は日の高さを少し持ち上げて落とす（構えの日は低く、そのままだと影が画面の外まで伸びて馬の足もとに残らない）
+  sun.position.set(sunDir.x, Math.max(sunDir.y, 0.42), sunDir.z).normalize().multiplyScalar(40);
+  sun.castShadow = true;
+  sun.shadow.mapSize.setScalar(2048);
+  Object.assign(sun.shadow.camera, { left: -6, right: 6, top: 6, bottom: -6, near: 1, far: 80 });
+  sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.02;
+  sun.shadow.radius = B.dark > 0.7 ? 2 : 6;
+  sun.shadow.intensity = B.dark;
+  scene.add(sun);
 
-  // 地面：走路の芝（縞）、内馬場、外の芝。
+  // 地面：走路（芝は刈り込みの縞）、内馬場、外の舗装。質感・縞・むらはシェーダが描く（look.js）
   const dirtCourse = surface === 'ダート';
-  const tex = dirtCourse ? dirtTexture() : turfTexture();
-  tex.repeat.set(dirtCourse ? 6 : 1, dirtCourse ? 60 : 40);
-  const turf = new THREE.Mesh(new THREE.PlaneGeometry(INNER_X - OUTER_X, 320), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95 }));
-  turf.rotation.x = -Math.PI / 2;
-  turf.position.set((INNER_X + OUTER_X) / 2, 0, 0);
-  bg.add(turf);
-  const infield = new THREE.Mesh(new THREE.PlaneGeometry(400, 320), new THREE.MeshStandardMaterial({ color: B.infield, roughness: 1 }));
-  infield.rotation.x = -Math.PI / 2;
-  infield.position.set(INNER_X + 200, -0.01, 0);
-  bg.add(infield);
-  const apron = new THREE.Mesh(new THREE.PlaneGeometry(10, 320), new THREE.MeshStandardMaterial({ color: B.apron ?? 0x8e8a80, roughness: 1 }));
-  apron.rotation.x = -Math.PI / 2;
-  apron.position.set((OUTER_X + STAND_X) / 2, -0.005, 0);
-  bg.add(apron);
+  const flat = (w, l, mat, x, y) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l).rotateX(-Math.PI / 2), mat);
+    m.position.set(x, y, 0);
+    m.receiveShadow = true;
+    bg.add(m);
+    return m;
+  };
+  flat(INNER_X - OUTER_X, 520, groundMaterial(dirtCourse ? { kind: 'dirt', env, colors: DIRT } : { kind: 'turf', env, colors: TURF, stripe: 7 }), (INNER_X + OUTER_X) / 2, 0);
+  flat(400, 520, groundMaterial({ kind: B.sand ? 'dirt' : 'field', env, colors: B.infield }), INNER_X + 199, -0.01);   // 走路の下へ 1m 重ねる（端を合わせると、低いカメラで隙間に空の線が出た）
+  flat(10, 520, new THREE.MeshLambertMaterial({ color: B.apron ?? 0x8e8a80 }), (OUTER_X + STAND_X) / 2, -0.005);
   // 決勝線（白い線）
   const line = new THREE.Mesh(new THREE.PlaneGeometry(INNER_X - OUTER_X, 0.12), new THREE.MeshBasicMaterial({ color: 0xffffff }));
   line.rotation.x = -Math.PI / 2;
@@ -514,7 +594,7 @@ function buildStage(o) {
   if (S.post !== false) bg.add(post);
 
   // スタンド：段になった観客席と屋根。
-  const crowd = new THREE.Mesh(new THREE.PlaneGeometry(320, 26), new THREE.MeshStandardMaterial({ map: crowdTexture(), roughness: 0.9 }));
+  const crowd = new THREE.Mesh(new THREE.PlaneGeometry(320, 26), new THREE.MeshStandardMaterial({ map: crowdTexture(), color: 0xd0d2d6, roughness: 0.95 }));
   crowd.rotation.y = Math.PI / 2;
   crowd.rotation.x = 0;
   crowd.position.set(STAND_X - 9, 9, 0);
@@ -530,46 +610,52 @@ function buildStage(o) {
   const wall = new THREE.Mesh(new THREE.BoxGeometry(1, 3, 320), new THREE.MeshStandardMaterial({ color: 0x2f5a3a, roughness: 0.8 }));
   wall.position.set(STAND_X, 1.5, 0);
   if (B.stand) bg.add(wall);
+  // 木は葉の塊の形とシェーダ（look.js。観戦の外の木と同じ）
+  const treeMat = leafMaterial(env);
+  const tree = (list) => {
+    if (!list.length) return;
+    [3, 8].forEach((sd, k) => {
+      const mine = list.filter((_, i) => i % 2 === k);
+      const im = new THREE.InstancedMesh(crownGeometry(sd, 8, 2), treeMat, mine.length);
+      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0);
+      mine.forEach((t, i) => {
+        im.setMatrixAt(i, m4.compose(new THREE.Vector3(t.x, t.y, t.z), q.setFromAxisAngle(up, t.a), new THREE.Vector3(t.r, t.r * 1.15, t.r)));
+        im.setColorAt(i, new THREE.Color(t.c));
+      });
+      im.frustumCulled = false;
+      bg.add(im);
+    });
+  };
+  const LEAF = [0x5c7f36, 0x6c8f40, 0x4f7332];
   // park：スタンドの代わりに、外の芝コース（白いラチ 2 本）・生け垣・丸い樹冠の高い木立（写真の奥）
   if (B.park) {
-    const grass = new THREE.Mesh(new THREE.PlaneGeometry(200, 520), new THREE.MeshStandardMaterial({ color: 0x4f8f3e, roughness: 1 }));
-    grass.rotation.x = -Math.PI / 2;
-    grass.position.set(OUTER_X - 100, -0.004, 0);
-    bg.add(grass);
+    flat(200, 520, groundMaterial({ kind: 'turf', env, colors: TURF, stripe: 12 }), OUTER_X - 100, -0.004);
     bg.add(rail(OUTER_X - 16, -160, 160, railMat, railMat));
-    const hedge = new THREE.Mesh(new THREE.BoxGeometry(3, 2.6, 520), new THREE.MeshStandardMaterial({ color: 0x2c5a2a, roughness: 1 }));
-    hedge.position.set(OUTER_X - 40, 1.3, 0);
-    bg.add(hedge);
-    const leaf = [0x2d5f2c, 0x3a6e33, 0x26502a].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 1 }));
     const rp = seeded((hero.id ?? 1) + 7);
-    // 木立は遠く（望遠で寄せると近い木は画面の上半分を覆った）
-    for (let i = 0; i < 90; i++) {
-      const r0 = 5 + rp() * 5;
-      const t = new THREE.Mesh(new THREE.SphereGeometry(r0, 10, 8), leaf[i % 3]);
-      t.position.set(OUTER_X - 110 - rp() * 50, 5 + rp() * 6, -260 + i * 6 + rp() * 4);
-      t.scale.y = 1.15;
-      bg.add(t);
-    }
+    // 生け垣も葉の塊（箱のままだと緑の壁に見えた）。木立は遠く（望遠で寄せると近い木は画面の上半分を覆った）
+    tree(Array.from({ length: 150 }, (_, i) => ({ x: OUTER_X - 40, y: 1.1, z: -150 + i * 2 + rp(), r: 1.7, a: rp() * 6, c: 0x4a6a2e })));
+    tree(Array.from({ length: 90 }, (_, i) => ({ x: OUTER_X - 110 - rp() * 50, y: 5 + rp() * 6, z: -260 + i * 6 + rp() * 4, r: 5 + rp() * 5, a: rp() * 6, c: LEAF[i % 3] })));
   }
-  // 内馬場の向こうの木立（低い円錐）
+  // 内馬場の向こうの木立
   const rnd = seeded(hero.id ?? 1);
-  const treeMat = new THREE.MeshStandardMaterial({ color: 0x2e6a32, roughness: 1 });
-  for (let i = 0; i < (B.trees ? 60 : 0); i++) {
-    const t = new THREE.Mesh(new THREE.ConeGeometry(2 + rnd() * 2, 7 + rnd() * 6, 7), treeMat);
-    t.position.set(INNER_X + 70 + rnd() * 60, 4, -200 + i * 7 + rnd() * 4);
-    bg.add(t);
-  }
+  if (B.trees) tree(Array.from({ length: 60 }, (_, i) => { const r = 3 + rnd() * 3; return { x: INNER_X + 70 + rnd() * 60, y: r * 0.9, z: -200 + i * 7 + rnd() * 4, r, a: rnd() * 6, c: LEAF[i % 3] }; }));
 
   // 馬：主役と相手。脚の位相は update に「進んだ距離」で渡す（1 完歩 = STRIDE m）。
   const models = [];
   const place = (h, dx, dz, ph, detail) => {
     const m = makeHorse({ id: h.id, gate: h.gate ?? 1, frame: h.frame ?? 1, coat: h.coat, marks: h.marks ?? null, silks: h.silks ?? null, gear: h.gear ?? null, detail,
       riderPose: h === hero ? riderPose : 'race', riderRig: h.rig?.rider ?? null });
+    // 毛の材質（horsebatch.js）。騎手はカードエディットで作り直すのでまとめない。部位の先端と蹄の形は、部品を外す前に測る
+    for (const k of [...Object.keys(m.parts ?? {}), 'lf.fetlock', 'rf.fetlock', 'lh.fetlock', 'rh.fetlock']) { const ob = rigObject(m, k); if (ob) tipLocal(m, k, ob); }
+    m.hoof = m.legs.map((L) => hoofPoints(L.fetlock));
+    m.batch = batchHorse(m, { keepPhysical: true, skip: m.rider });
+    shadeAll(m.group);
     poseModel(m, ph, h.legPose, dx, dz, h.rig?.horse ?? null);
     subject.add(m.group);
+    // 足もとの柔らかい陰（影の布だけだと、宙に浮いた脚の下が明るいまま）。地面の側に置く
     const sh = makeShadowPatch();
-    sh.position.set(dx, 0.02, dz);
-    subject.add(sh);
+    sh.position.set(flip ? -dx : dx, 0.015, flip ? -dz : dz);
+    bg.add(sh);
     const cl = dirtCourse ? dust(rnd) : clods(rnd, 14);
     cl.position.set(dx, 0, dz);
     subject.add(cl);
@@ -601,7 +687,9 @@ function buildStage(o) {
 
   const dispose = () => {
     // 馬は disposeHorse で（顔の布は使い回すので捨てない）。舞台は全部捨てる。
-    for (const m of models) disposeHorse(m.group);
+    for (const m of models) { m.batch.dispose(); disposeHorse(m.group); }
+    sun.shadow.dispose?.();
+    sun.shadow.map?.dispose();
     const horseGroups = new Set(models.map((m) => m.group));
     for (const c of subject.children) {
       if (horseGroups.has(c)) continue;
@@ -612,14 +700,14 @@ function buildStage(o) {
       for (const mt of [x.material].flat()) { if (!mt) continue; mt.map?.dispose(); mt.dispose(); }
     });
   };
-  return { scene, camera, bg, subject, models, sunDir, wind, dispose };
+  return { scene, camera, bg, subject, models, sunDir, wind, sky, envKey: `${o.backdrop ?? 'sunset'}:${dirtCourse}:${sunDir.toArray().map((x) => x.toFixed(2))}`, envGround: dirtCourse ? 0x7d6444 : 0x3f6b28, dispose };
 }
 
 /**
  * カードエディットの生の舞台。撮影の舞台を 1 度組み、脚の運び・脚の角度・カメラは組み直さずに動かす（スライダーを動かすたびに
  * 舞台を作り直すと、芝や観客の布を毎回描いて重い）。馬具・騎手の姿勢・勝負服・構え・背景など形の変わる値は呼び出し側が作り直す。
  * 描画器は呼び出し側が渡す（カードの絵を撮るのと同じ 1 つを使い回す。WebGL を増やさない：落とし穴 23）。
- * 描いた絵は 2D の canvas に写す（背景だけ少しぼかして、カードの絵に近づける）。
+ * 描いた絵は 2D の canvas に写す（馬の層を先に描いて取っておき、背景の上に重ねる）。
  */
 export function createPoseStage(o) {
   const st = buildStage({ ...o, width: o.width ?? 606, height: o.height ?? 626 });
@@ -632,7 +720,7 @@ export function createPoseStage(o) {
   const camera = st.camera;
   const v = new THREE.Vector3();
   const toCanvas = (p, w, h) => { v.copy(p).project(camera); return { x: (v.x + 1) / 2 * w, y: (1 - v.y) / 2 * h, z: v.z }; };
-  let curFx = null;
+  let curFx = null, tmp = null;
   const riderPoint = (key) => hero.rider?.localToWorld(new THREE.Vector3(...riderPointPos(riderPoseName, rig?.rider, key))) ?? null;
   return {
     /** 脚の運びと脚ごとの角度を当て直す。 */
@@ -645,7 +733,7 @@ export function createPoseStage(o) {
     setRig(r) {
       rig = r ?? null;
       const k = JSON.stringify(rig?.rider ?? null);
-      if (k !== riderKey) { riderKey = k; hero.setRiderRig(rig?.rider ?? null); }
+      if (k !== riderKey) { riderKey = k; hero.setRiderRig(rig?.rider ?? null); shadeAll(hero.rider); }
       poseModel(hero, ph, lp, 0, 0, rig?.horse ?? null);
     },
     /**
@@ -717,9 +805,9 @@ export function createPoseStage(o) {
       camera.updateMatrixWorld();
       st.wind?.update(0, 17, camera);
     },
-    /** canvas（2D）へ描く。blur は背景のぼかし（px）。 */
+    /** canvas（2D）へ描く（カードの絵と同じ描き方）。 */
     // fx：固有スキルのエフェクト（{ kind, time, seed }。カードエディットの見本。焼き込むカードの絵と同じ 3D の描き方）
-    render(renderer, canvas, blur = 3, fx = null) {
+    render(renderer, canvas, fx = null) {
       // 種類と時間が同じあいだはエフェクトを作り直さない（カメラだけ変わったときは同じ時刻で 1 度更新して、見る角度に合わせる）
       const key = fx ? `${fx.kind}:${fx.time ?? 0}:${fx.seed ?? 1}` : null;
       if (curFx && curFx.key !== key) { detachFx(curFx); curFx = null; }
@@ -731,21 +819,16 @@ export function createPoseStage(o) {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.92;
-      st.subject.visible = false;
-      renderer.setClearColor(0x000000, 1);
-      renderer.render(st.scene, camera);
-      g.save();
-      if (blur && typeof g.filter === 'string') g.filter = `blur(${blur}px)`;
-      g.drawImage(renderer.domElement, -blur * 2, -blur * 2, w + blur * 4, h + blur * 4);
-      g.restore();
-      st.subject.visible = true;
-      st.bg.visible = false;
-      renderer.setClearColor(0x000000, 0);
-      renderer.render(st.scene, camera);
+      kitOf(renderer);
+      renderSubject(renderer, st);
+      const front = (tmp ??= document.createElement('canvas'));
+      if (front.width !== w || front.height !== h) { front.width = w; front.height = h; }
+      const fg = front.getContext('2d');
+      fg.clearRect(0, 0, w, h);
+      fg.drawImage(renderer.domElement, 0, 0, w, h);
+      renderBackground(renderer, st, w, h);
       g.drawImage(renderer.domElement, 0, 0, w, h);
-      st.bg.visible = true;
+      g.drawImage(front, 0, 0);
       if (curFx) g.drawImage(fxLayer(renderer, st, curFx, w, h), 0, 0);
     },
     dispose() { detachFx(curFx); curFx = null; st.dispose(); },

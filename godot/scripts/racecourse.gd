@@ -19,22 +19,17 @@ const TRACKS_PATH := "res://data/tracks.json"
 const OrbitCamera := preload("res://scripts/orbit_camera.gd")
 const HorseModel := preload("res://scripts/horse_model.gd")
 const UIK := preload("res://scripts/ik/ui.gd")   # 育成モードと同じ字体と配色（画面の札・順位表）
+const Look := preload("res://scripts/look.gd")   # 地面・空・木のシェーダと質感の布（ゲームの look.js と同じ見た目）
 const SKILL_FX := preload("res://scripts/skill_fx.gd")   # 固有スキルの発動のエフェクト
 const RACES_PATH := "res://data/races.json"
 const STRIDE := 7.0      # 襲歩の 1 完歩（m）
 const RUN_OUT := 14.0    # 最後の馬がゴールしてから再生を続ける秒数（ゴールの後の流し）
 const CANTER := 7.5      # ゴールの後に落ち着く駈歩の速さ（m/s）。止めずに走り抜けさせる
 const EASE := 4.5        # 駈歩へ落ちるまでの時定数（秒）
+const AMB_K := 1.1        # 空の光の強さの倍率（ゲームは半球光に空の映り込みの分が足される）
 const RAIL_GAP := 1.0    # 横位置の 0 は内ラチの位置。馬の体と騎手の脚が柵に被らないよう、絵では 1m 外へ出す
 
-# 色。走路と内馬場は同系の緑にしない（three.js 版で、どこが走路か分からなくなった）
-const C_TURF_A := Color(0.14, 0.40, 0.13)
-const C_TURF_B := Color(0.19, 0.48, 0.17)
-const C_TURF_WORN := Color(0.30, 0.40, 0.17)   # 内ラチ沿いの荒れ（開催が進むと内が傷む）
-const C_DIRT_A := Color(0.40, 0.28, 0.17)
-const C_DIRT_B := Color(0.46, 0.33, 0.21)
-const C_INFIELD := Color(0.13, 0.30, 0.11)
-const C_OUTFIELD := Color(0.15, 0.33, 0.12)
+# 芝・砂・空の色は look.gd（ゲームの track.js・raceview.js と同じ値）
 const C_APRON := Color(0.50, 0.48, 0.45)
 const C_RAIL := Color(0.96, 0.96, 0.96)
 const C_STAND := Color(0.80, 0.81, 0.83)
@@ -80,7 +75,8 @@ var embedded := false
 var light := "day"          # 光：day（昼）・dusk（冬の午後の低い日。有馬記念は 12 月の 15 時台）
 var winter := false         # 冬枯れの内馬場（有馬記念のころ、野芝は茶色く休む。走路は洋芝を播いて緑のまま）
 var env: Environment
-var sky_mat: ProceduralSkyMaterial
+var sky_mat: ShaderMaterial
+var ground_mats: Array = [] # 太陽と空の色を見るシェーダ（地面・葉）。_apply_light がまとめて渡す
 var bc                      # broadcast.gd（中継の演出：自動のカメラ・画面の表示）
 const GATE_W := 1.05        # 発馬機の 1 枠の幅（m）
 const Broadcast := preload("res://scripts/broadcast.gd")
@@ -168,10 +164,11 @@ func _args() -> Dictionary:
 
 func _shoot(path: String) -> void:
 	# 草の模様（NoiseTexture2D）は裏で作られるので、数コマ待ってから撮る
-	for i in 40:
+	for i in 12:
 		await get_tree().process_frame
 		if not race.is_empty():
 			_update_race(0.0, true)   # 止めた時刻の姿でカメラも合わせる
+			_fit_shadow()
 	get_viewport().get_texture().get_image().save_png(path)
 	print("saved ", path)
 	get_tree().quit()
@@ -249,38 +246,47 @@ func forward(i: int) -> Vector3:
 # ------------------------------------------------------------------ 環境（空・光）
 
 func _build_environment() -> void:
-	sky_mat = ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.30, 0.52, 0.85)
-	sky_mat.sky_horizon_color = Color(0.72, 0.80, 0.88)
-	sky_mat.ground_horizon_color = Color(0.55, 0.62, 0.55)
-	sky_mat.ground_bottom_color = Color(0.2, 0.25, 0.18)
-	sky_mat.sun_angle_max = 20.0
+	sky_mat = Look.shader("sky")
+	sky_mat.set_shader_parameter("noise", Look.tex("noise"))
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
+	sky.radiance_size = Sky.RADIANCE_SIZE_256
 	env = Environment.new()
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.6
-	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.05
+	# ゲームは中間の色をそのまま出し、明るい所だけを丸める（look.js の GRADE）。ACES は勝負服と芝の色がくすむ
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	env.adjustment_enabled = true
+	# 互換レンダラは対比が元から強く出るので、足さない（足すと陰の側の木と馬が黒く潰れた）
+	var compat := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	env.adjustment_saturation = 1.0 if compat else 1.2
+	env.adjustment_contrast = 0.94 if compat else 1.06
 	env.ssao_enabled = true   # Forward+ だけで効く（互換レンダラでは無視される）
+	env.ssao_radius = 0.6
+	env.ssao_intensity = 1.6
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.70, 0.78, 0.86)
-	env.fog_density = 0.00012
-	env.fog_aerial_perspective = 0.4
+	env.fog_mode = Environment.FOG_MODE_DEPTH
+	env.fog_depth_begin = 260.0
+	env.fog_depth_end = 2400.0
+	env.fog_depth_curve = 1.0
+	env.fog_density = 1.0
+	env.fog_sky_affect = 0.0   # 空のシェーダが地平の霞を自分で描く
 	env.glow_enabled = true
-	env.glow_intensity = 0.4
+	env.glow_intensity = 0.25
+	env.glow_hdr_threshold = 1.1
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
 
 	var sun := DirectionalLight3D.new()
 	sun.name = "Sun"
-	sun.light_energy = 1.3
-	sun.light_color = Color(1.0, 0.97, 0.9)
 	sun.shadow_enabled = true
-	sun.directional_shadow_max_distance = 700.0
+	sun.shadow_opacity = 0.92
+	sun.shadow_blur = 1.2
+	sun.shadow_bias = 0.04
+	sun.shadow_normal_bias = 1.2
+	sun.directional_shadow_blend_splits = true
 	add_child(sun)
 
 
@@ -302,33 +308,51 @@ func _aim_sun() -> void:
 ## 空・日差し・霞の色。dusk は冬の午後：空の低いところが橙に焼け、日差しは黄色く、影が長い
 func _apply_light() -> void:
 	var sun: DirectionalLight3D = get_node("Sun")
-	if light == "dusk":
-		sky_mat.sky_top_color = Color(0.26, 0.40, 0.66)
-		sky_mat.sky_horizon_color = Color(0.96, 0.74, 0.52)
-		sky_mat.ground_horizon_color = Color(0.62, 0.52, 0.40)
-		sky_mat.sun_angle_max = 30.0
-		sun.light_color = Color(1.0, 0.80, 0.58)
-		sun.light_energy = 1.25
-		env.ambient_light_energy = 0.48
-		env.fog_light_color = Color(0.90, 0.72, 0.56)
-		env.fog_density = 0.00018
-		env.tonemap_exposure = 1.0
-	else:
-		sky_mat.sky_top_color = Color(0.30, 0.52, 0.85)
-		sky_mat.sky_horizon_color = Color(0.72, 0.80, 0.88)
-		sky_mat.ground_horizon_color = Color(0.55, 0.62, 0.55)
-		sky_mat.sun_angle_max = 20.0
-		sun.light_color = Color(1.0, 0.97, 0.9)
-		sun.light_energy = 1.3
-		env.ambient_light_energy = 0.6
-		env.fog_light_color = Color(0.70, 0.78, 0.86)
-		env.fog_density = 0.00012
-		env.tonemap_exposure = 1.05
+	var K: Dictionary = Look.SKY[light]
+	var sd: Vector3 = sun.global_transform.basis.z   # 地面から太陽へ
+	var sc := Color(String(K.sun_col))
+	var dirt: bool = track.surface == "dirt"
+	for q in [["top_col", K.top], ["mid_col", K.mid], ["bot_col", K.bot], ["cloud_col", K.cloud], ["shade_col", K.shade], ["hill_col", K.hill], ["hemi_top", K.h_top], ["hemi_bot", K.h_bot], ["ground_col", "#7d6444" if dirt else "#3f6b28"]]:
+		sky_mat.set_shader_parameter(q[0], Color(String(q[1])))
+	sky_mat.set_shader_parameter("sun_dir", sd)
+	sky_mat.set_shader_parameter("sun_col", sc)
+	sky_mat.set_shader_parameter("cover", K.cover)
+	sky_mat.set_shader_parameter("glow", K.glow)
+	sky_mat.set_shader_parameter("seed_", float(absi(hash(course_id)) % 97) / 97.0)
+	for m in ground_mats:
+		m.set_shader_parameter("sun_dir", sd)
+		m.set_shader_parameter("sky_col", Color(String(K.mid)))
+		m.set_shader_parameter("sun_col", sc)
+		m.set_shader_parameter("sun_k", K.sun)
+	sun.light_color = sc
+	sun.light_energy = K.sun
+	env.ambient_light_energy = float(K.amb) * AMB_K * (1.6 if RenderingServer.get_current_rendering_method() == "gl_compatibility" else 1.0)   # 互換レンダラは空の光が弱く出る
+	env.fog_light_color = Color(String(K.fog))
+
+
+## 影の布を、いま写しているあたりだけに張る。全体に張ると、望遠で寄った馬の影が 1 画素の塊になった。
+## 望遠は遠くを狭く写すので、細かい 3 枚を手前に使わず、見ている馬の少し手前から奥までを最後の 1 枚で受け持つ
+func _fit_shadow() -> void:
+	var sun: DirectionalLight3D = get_node("Sun")
+	var d := 320.0
+	if not race.is_empty() and not runners.is_empty() and cam_mode not in ["stand", "aerial", "ride", "free"]:
+		var r: Dictionary = fshot.r if not fshot.is_empty() else _ranked()[0]
+		d = camera.global_position.distance_to((r.node as Node3D).global_position)
+	# 距離は 1 割 5 分の刻みで（毎コマ少しずつ変えると、影の縁がちらつく）
+	d = pow(1.15, ceilf(log(maxf(d, 6.0)) / log(1.15)))
+	var far := d + 45.0
+	if is_equal_approx(sun.directional_shadow_max_distance, far):
+		return
+	sun.directional_shadow_max_distance = far
+	var near := clampf((d - 14.0) / far, 0.12, 0.85)
+	sun.directional_shadow_split_1 = near * 0.35
+	sun.directional_shadow_split_2 = near * 0.7
+	sun.directional_shadow_split_3 = near
 
 
 # ------------------------------------------------------------------ メッシュの道具
 
-func _mesh(v: PackedVector3Array, nrm: PackedVector3Array, col: PackedColorArray, uv: PackedVector2Array, idx: PackedInt32Array) -> ArrayMesh:
+func _mesh(v: PackedVector3Array, nrm: PackedVector3Array, col: PackedColorArray, uv: PackedVector2Array, idx: PackedInt32Array, uv2 := PackedVector2Array()) -> ArrayMesh:
 	var arr := []
 	arr.resize(Mesh.ARRAY_MAX)
 	arr[Mesh.ARRAY_VERTEX] = v
@@ -338,6 +362,8 @@ func _mesh(v: PackedVector3Array, nrm: PackedVector3Array, col: PackedColorArray
 		arr[Mesh.ARRAY_COLOR] = col
 	if uv.size() > 0:
 		arr[Mesh.ARRAY_TEX_UV] = uv
+	if uv2.size() > 0:
+		arr[Mesh.ARRAY_TEX_UV2] = uv2
 	arr[Mesh.ARRAY_INDEX] = idx
 	var m := ArrayMesh.new()
 	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
@@ -379,113 +405,35 @@ func _add(mesh: Mesh, mat: Material, nm := "") -> MeshInstance3D:
 	return mi
 
 
-## 草・砂のむら。色に掛けるので、暗くし過ぎないよう 0.82〜1.05 に収める。
-static var _detail := {}
-## 走路の細かな質感（ゲームの speedfx.js の trackDetailTexture と同じ描き方）。明るさ 0.7〜1.0、平均 0.95 で、刈り込みの縞（頂点色）に掛ける
-func _detail_tex(turf: bool) -> Texture2D:
-	var key := "t" if turf else "d"
-	if _detail.has(key):
-		return _detail[key]
-	var S := 256
-	var img := Image.create(S, S, false, Image.FORMAT_RGB8)
-	img.fill(Color(0.95, 0.95, 0.95))
-	var seed := [337 if turf else 991]
-	var rnd := func() -> float:
-		seed[0] = (seed[0] * 1664525 + 1013904223) & 0xffffffff
-		return float((seed[0] >> 8) & 0xffffff) / 16777216.0
-	# 大きなむら（踏まれて色の変わった所）
-	for i in 26:
-		var x: float = rnd.call() * S
-		var y: float = rnd.call() * S
-		var rad: float = 18.0 + rnd.call() * 34.0
-		var v := 200.0 / 255.0 if rnd.call() < 0.5 else 1.0
-		for dy in range(-int(rad), int(rad) + 1):
-			for dx in range(-int(rad), int(rad) + 1):
-				var dd := sqrt(dx * dx + dy * dy)
-				if dd > rad:
-					continue
-				var a := 0.55 * (1.0 - dd / rad)
-				var px := posmod(int(x) + dx, S)
-				var py := posmod(int(y) + dy, S)
-				var c := img.get_pixel(px, py)
-				img.set_pixel(px, py, c.lerp(Color(v, v, v), a))
-	if turf:
-		# 芝の葉：進行方向（v）に沿った線。速く流れると筋に見えて、走っている向きが読める
-		for i in 2600:
-			var v: float = (175.0 + floor(rnd.call() * 80.0)) / 255.0
-			var x: float = rnd.call() * S
-			var y: float = rnd.call() * S
-			var l: float = 6.0 + rnd.call() * 12.0
-			var sx: float = (rnd.call() - 0.5) * 3.0
-			var wdt := 2 if rnd.call() < 0.5 else 1
-			for k in int(l):
-				for ww in wdt:
-					img.set_pixel(posmod(int(x + sx * k / l) + ww, S), posmod(int(y) + k, S), Color(v, v, v))
-	else:
-		# 砂の粒と、蹄の跡のくぼみ
-		for i in 2600:
-			var v: float = (185.0 + floor(rnd.call() * 70.0)) / 255.0
-			var x := int(rnd.call() * S)
-			var y := int(rnd.call() * S)
-			var sz := 1 + int(rnd.call() * 2.5)
-			for dy in sz:
-				for dx in sz:
-					img.set_pixel(posmod(x + dx, S), posmod(y + dy, S), Color(v, v, v))
-		for i in 70:
-			var x := int(rnd.call() * S)
-			var y := int(rnd.call() * S)
-			var rx: float = 3.0 + rnd.call() * 3.0
-			var ry: float = 5.0 + rnd.call() * 3.0
-			for dy in range(-int(ry), int(ry) + 1):
-				for dx in range(-int(rx), int(rx) + 1):
-					if (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) > 1.0:
-						continue
-					var px := posmod(x + dx, S)
-					var py := posmod(y + dy, S)
-					img.set_pixel(px, py, img.get_pixel(px, py).lerp(Color(0.59, 0.59, 0.59), 0.55))
-	img.generate_mipmaps()
-	var t := ImageTexture.create_from_image(img)
-	_detail[key] = t
-	return t
-
-
-func _grain(freq: float, lo := 0.82) -> NoiseTexture2D:
-	var noise := FastNoiseLite.new()
-	noise.frequency = freq
-	noise.fractal_octaves = 4
-	var g := Gradient.new()
-	g.set_color(0, Color(lo, lo, lo))
-	g.set_color(1, Color(1.05, 1.05, 1.05))
-	var t := NoiseTexture2D.new()
-	t.width = 256
-	t.height = 256
-	t.seamless = true
-	t.noise = noise
-	t.color_ramp = g
-	return t
-
-
-## 走路の帯。lanes は内から外への横位置（m）。縦は 1 周の点、横は lanes。色は (横位置, 周回位置) から決める。
-func _band(lanes: PackedFloat32Array, color_at: Callable, uv_scale := 0.25, dy := 0.0) -> ArrayMesh:
+## 走路の帯。lanes は内から外への横位置（m）。uv は（横位置, 周回位置）の m、uv2 は進行方向（地面のシェーダが縞と筋を走路に沿わせる）。
+## 1 周の継ぎ目は頂点を 2 重にする（周回位置を 0 から lap まで通す。共有すると最後の 1 枚で布が逆流する）
+func _band(lanes: PackedFloat32Array, dy := 0.0) -> ArrayMesh:
 	var v := PackedVector3Array()
 	var nrm := PackedVector3Array()
-	var col := PackedColorArray()
 	var uv := PackedVector2Array()
+	var uv2 := PackedVector2Array()
 	var idx := PackedInt32Array()
 	var w := lanes.size()
-	for i in n:
+	for i in n + 1:
+		var f := forward(i)
 		for k in w:
 			v.append(at(i, lanes[k], dy))
 			nrm.append(Vector3.UP)   # 上に固定（落とし穴 3）
-			col.append(color_at.call(lanes[k], px[i]))
-			uv.append(Vector2(lanes[k] * uv_scale, px[i] * uv_scale))
+			uv.append(Vector2(lanes[k], px[i] if i < n else float(track.lap)))
+			uv2.append(Vector2(f.x, f.z))
 	for i in n:
-		var j := (i + 1) % n
 		for k in w - 1:
 			var a := i * w + k
-			var b := j * w + k
+			var b := a + w
 			idx.append_array([a, b, a + 1, a + 1, b, b + 1])
-	return _mesh(v, nrm, col, uv, _face_up(v, idx))
+	return _mesh(v, nrm, PackedColorArray(), uv, _face_up(v, idx), uv2)
+
+
+## 地面の材質を作って覚える（太陽と空の色は _apply_light が渡す）
+func _ground(kind: String, colors: Array, on_track := false, wet := 0.0, stripe := 0.0, width := 0.0) -> ShaderMaterial:
+	var m := Look.ground(kind, colors, on_track, wet, stripe, width)
+	ground_mats.append(m)
+	return m
 
 
 # ------------------------------------------------------------------ 組み立て
@@ -494,35 +442,21 @@ func _build_course() -> void:
 	var w: float = track.width
 	var turf: bool = track.surface == "turf"
 
-	# 走路。芝は刈り込みの縞（20m ごと）と内ラチ沿いの荒れ、ダートは濃淡の縞（ハロー掛けの跡）
-	var lanes := PackedFloat32Array([0.0, 1.5, 4.0, w * 0.5, w - 2.0, w])
-	var surf_color := func(off: float, p: float) -> Color:
-		var stripe := int(floor(p / 20.0)) % 2 == 0
-		if turf:
-			var c := C_TURF_A if stripe else C_TURF_B
-			return c.lerp(C_TURF_WORN, clampf(1.0 - off / 4.0, 0.0, 1.0) * 0.6)
-		return (C_DIRT_A if stripe else C_DIRT_B).lerp(C_DIRT_A, clampf(off / w, 0.0, 1.0) * 0.4)
-	var surf_mat := _mat(Color.WHITE, 0.95, true)
-	# 細かな質感（芝の葉・砂の粒・むら）。ノイズの粒だけでは寄ったカメラで地面が流れて見えず、疾走感が出なかった（ゲームの track.js と同じ絵）。
-	# 帯の uv は 4m で 1 なので、6m で一回りさせる
-	surf_mat.albedo_texture = _detail_tex(turf)
-	surf_mat.uv1_scale = Vector3(4.0 / 6.0, 4.0 / 6.0, 1.0)
-	surf_mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
-	_add(_band(lanes, surf_color), surf_mat, "Surface")
+	ground_mats = []
+	var wet: float = Look.WETNESS.get(String(race.get("ground", "良")), 0.0)
+	# 走路。質感・刈り込みの縞（20m ごと）・内ラチ沿いの荒れ・濡れた照りはシェーダが描く（ゲームの track.js と同じ値）
+	var surf_mat := _ground("turf" if turf else "dirt", Look.TURF if turf else Look.DIRT, true, wet, 20.0 if turf else 0.0, w)
+	_add(_band(PackedFloat32Array([0.0, w * 0.5, w])), surf_mat, "Surface")
 
 	# 米国の競馬場は芝がダートの内側（日本と逆）。ダートのレースでは内ラチの内に芝の帯と内ラチを描く
 	if track.abroad == "US" and not turf:
-		var inner_turf := func(off: float, p: float) -> Color:
-			return C_TURF_A if int(floor(p / 20.0)) % 2 == 0 else C_TURF_B
-		var tm := _mat(Color.WHITE, 0.95, true)
-		tm.albedo_texture = _grain(0.08)
-		_add(_band(PackedFloat32Array([-26.0, -5.0]), inner_turf, 0.25, -0.03), tm, "InnerTurf")
-		_build_rail(-5.0, 1.0)
+		_add(_band(PackedFloat32Array([-26.0, -5.0]), -0.03), _ground("turf", Look.TURF, true, wet, 20.0), "InnerTurf")
+		_build_rail(-5.0, 1.0, -1.0)
 
 	_build_infield(-0.4 if not (track.abroad == "US" and not turf) else -26.4)
 	_build_verge()
-	_build_rail(0.1, 1.1)
-	_build_rail(w - 0.1, 1.3)
+	_build_rail(0.1, 1.1, -1.0)
+	_build_rail(w - 0.1, 1.3, 1.0)
 	_build_finish()
 	_build_furlongs()
 	_build_stand()
@@ -548,8 +482,8 @@ func _build_infield(edge: float) -> void:
 		v.append(q); nrm.append(Vector3.UP); uv.append(Vector2(q.x, q.z) * 0.05)
 	for i in n:
 		idx.append_array([0, 1 + i, 1 + (i + 1) % n])
-	var m := _mat(C_INFIELD.lerp(Color(0.40, 0.35, 0.18), 0.75) if winter else C_INFIELD, 1.0)
-	m.albedo_texture = _grain(0.05, 0.75)
+	# 冬は内馬場の野芝が茶色く休む（走路は洋芝を播いて緑のまま）
+	var m := _ground("field", Look.WINTER_ROUGH if winter else Look.ROUGH, false, 0.5 * float(Look.WETNESS.get(String(race.get("ground", "良")), 0.0)))
 	_add(_mesh(v, nrm, PackedColorArray(), uv, _face_up(v, idx)), m, "Infield")
 
 
@@ -574,8 +508,7 @@ func _build_verge() -> void:
 			var a := i * 3 + k
 			var b := j * 3 + k
 			idx.append_array([a, b, a + 1, a + 1, b, b + 1])
-	var m := _mat(C_OUTFIELD.lerp(Color(0.42, 0.37, 0.20), 0.6) if winter else C_OUTFIELD, 1.0)
-	m.albedo_texture = _grain(0.05, 0.75)
+	var m := _ground("field", Look.WINTER_ROUGH if winter else Look.ROUGH, false, 0.5 * float(Look.WETNESS.get(String(race.get("ground", "良")), 0.0)))
 	_add(_mesh(v, nrm, PackedColorArray(), uv, _face_up(v, idx)), m, "Verge")
 
 	# 遠景の地面。走路より必ず下に置く（上にあると走路を隠す）
@@ -583,50 +516,57 @@ func _build_verge() -> void:
 	var size := Vector2(float(b.maxX) - float(b.minX), float(b.maxZ) - float(b.minZ)) * 3.0
 	var plane := PlaneMesh.new()
 	plane.size = size
-	var gm := _mat(C_OUTFIELD.darkened(0.08), 1.0)
-	gm.albedo_texture = _grain(0.02, 0.7)
-	gm.uv1_scale = Vector3(size.x / 40.0, size.y / 40.0, 1)
-	var g := _add(plane, gm, "Ground")
+	var g := _add(plane, m, "Ground")
 	g.position = Vector3((float(b.minX) + float(b.maxX)) / 2.0, ground_y - 0.05, (float(b.minZ) + float(b.maxZ)) / 2.0)
 
 
-## ラチ：上の横木（断面の箱）と、5m ごとの支柱。白い線として読めることが大事。
-func _build_rail(off: float, height: float) -> void:
+## ラチ：丸みのある白い横木と、走路から外れる側へ少し傾けた支柱（馬の脚が当たらない形）。ゲームの track.js の buildRail と同じ形。
+## lean は支柱の根もとが横木から離れる向き（+1 で外へ、-1 で内へ）。陰の側も白く見えるよう、少し自分で光らせる
+func _build_rail(off: float, height: float, lean := -1.0) -> void:
 	var v := PackedVector3Array()
 	var nrm := PackedVector3Array()
 	var idx := PackedInt32Array()
-	var t := 0.09   # 横木の厚み
-	var hh := 0.16  # 横木の高さ
-	for i in n:
+	const SEG := 6
+	const R := 0.065
+	for i in n + 1:
 		var o := outward(i)
-		var base := at(i, off)
-		var corners := [
-			[base + o * (-t) + Vector3.UP * (height - hh), -o],
-			[base + o * (-t) + Vector3.UP * height, Vector3.UP],
-			[base + o * t + Vector3.UP * height, Vector3.UP],
-			[base + o * t + Vector3.UP * (height - hh), o],
-		]
-		for c in corners:
-			v.append(c[0]); nrm.append(c[1])
+		var c := at(i, off, height - R)
+		for k in SEG:
+			var a := TAU * k / SEG
+			var d := o * cos(a) + Vector3.UP * sin(a)
+			v.append(c + o * cos(a) * R + Vector3.UP * sin(a) * R * 1.15)
+			nrm.append(d)
 	for i in n:
-		var j := (i + 1) % n
-		for k in 3:
-			var a := i * 4 + k
-			var b := j * 4 + k
-			idx.append_array([a, b, a + 1, a + 1, b, b + 1])
-	# ラチは光の当たり方より「白い線」として読めることが大事（three.js 版と同じく陰を付けない）
-	var rail_mat := _mat(C_RAIL, 0.5)
-	rail_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		for k in SEG:
+			var a := i * SEG + k
+			var b := i * SEG + (k + 1) % SEG
+			# Godot の表は時計回り（外積が面の外と逆を向く）
+			var out := (v[a + SEG] - v[a]).cross(v[b] - v[a]).dot(nrm[a] + nrm[b]) > 0.0
+			idx.append_array([a, b, a + SEG, b, b + SEG, a + SEG] if out else [a, a + SEG, b, b, a + SEG, b + SEG])
+	var rail_mat := _mat(C_RAIL, 0.45)
+	rail_mat.cull_mode = BaseMaterial3D.CULL_BACK
+	rail_mat.emission_enabled = true
+	rail_mat.emission = Color("#3c4046")
 	_add(_mesh(v, nrm, PackedColorArray(), PackedVector2Array(), idx), rail_mat, "Rail")
 
-	var post := BoxMesh.new()
-	post.size = Vector3(0.08, height, 0.08)
+	var post := CylinderMesh.new()
+	post.top_radius = 0.03
+	post.bottom_radius = 0.036
+	post.height = 1.0
+	post.radial_segments = 6
+	post.rings = 1
+	var cnt := int(float(track.lap) / 3.0)
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = post
-	mm.instance_count = n
-	for i in n:
-		mm.set_instance_transform(i, Transform3D(Basis(), at(i, off, height / 2.0)))
+	mm.instance_count = cnt
+	for i in cnt:
+		var p := float(track.lap) * i / cnt
+		var foot := at_p(p, off + lean * 0.28)
+		var head := at_p(p, off, height - 0.1)
+		var y := head - foot
+		var x := y.cross(outward(index_of(p))).normalized()
+		mm.set_instance_transform(i, Transform3D(Basis(x, y, x.cross(y.normalized())), (foot + head) / 2.0))
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.material_override = rail_mat
@@ -816,12 +756,18 @@ func _build_stand() -> void:
 
 	var stand_mat := _mat(C_STAND, 0.8)
 	# 前庭（スタンドと外ラチの間の舗装）
-	var apron := PlaneMesh.new()
-	apron.size = Vector2(length, 26.0)
-	var am := _add(apron, _mat(C_APRON, 0.9), "Apron")
-	var ac := mid + o * 19.0
-	ac.y = base_y + 0.06   # 外ラチの外の帯と同じ高さだと重なって見えない
-	am.transform = Transform3D(basis, ac)
+	# 走路の高さに沿わせる（1 枚の平らな板だと、坂のある場で外の芝の下へ潜って見えなくなった）
+	var av := PackedVector3Array()
+	var an := PackedVector3Array()
+	var ai := PackedInt32Array()
+	var cnt := posmod(i1 - i0, n)
+	for k in cnt + 1:
+		for off in [w + 6.0, w + 33.0]:
+			av.append(at(i0 + k, off, 0.07))
+			an.append(Vector3.UP)
+	for k in cnt:
+		ai.append_array([k * 2, k * 2 + 1, k * 2 + 2, k * 2 + 1, k * 2 + 3, k * 2 + 2])
+	_add(_mesh(av, an, PackedColorArray(), PackedVector2Array(), _face_up(av, ai)), _mat(C_APRON, 0.9), "Apron")
 
 	# 下の段：14 段、奥へ 0.9m・上へ 0.42m ずつ
 	var d0 := 32.0
@@ -860,8 +806,7 @@ func _build_stand() -> void:
 		cm.position = cp
 
 	# 観客：段の上に小さな人影を並べる（MultiMesh、色は服の色）。空席も混ぜる
-	var person := BoxMesh.new()
-	person.size = Vector3(0.45, 0.85, 0.4)
+	var person := Look.mesh("person")   # 胴と頭（ゲームの track.js の personGeometry）
 	var rng := RandomNumberGenerator.new()
 	rng.seed = hash(course_id)
 	var spots: Array = []
@@ -881,19 +826,33 @@ func _build_stand() -> void:
 			if rng.randf() < dens:
 				spots.append(a + dir * s2 + o * (row_d + rng.randf() * 0.4) + Vector3.UP * (base_y - a.y + 0.06 + 0.42 + rng.randf() * 0.08))
 		row_d += 0.85
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.use_colors = true
-	mm.mesh = person
-	mm.instance_count = spots.size()
-	for k in spots.size():
-		mm.set_instance_transform(k, Transform3D(basis, spots[k]))
-		mm.set_instance_color(k, CROWD[rng.randi() % CROWD.size()])
-	var mmi := MultiMeshInstance3D.new()
-	mmi.name = "Crowd"
-	mmi.multimesh = mm
-	mmi.material_override = _mat(Color.WHITE, 0.9, true)
-	course_root.add_child(mmi)
+	# 直線に沿って 10 区画に分ける（1 つにまとめると、端が少し写っただけで 2 万人を全員描く）
+	var blocks: Array = []
+	for k in 10:
+		blocks.append([])
+	for q in spots:
+		blocks[clampi(int((q - a).dot(dir) / length * 10.0), 0, 9)].append(q)
+	var crowd_mat := Look.shader("crowd")
+	var face := Basis.looking_at(o, Vector3.UP)   # +Z（顔）が走路の側
+	for list in blocks:
+		if list.is_empty():
+			continue
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_colors = true
+		mm.mesh = person
+		mm.instance_count = list.size()
+		for k in list.size():
+			# 背丈と体の向きを少しずつ変える（同じ箱が並ぶと人形の列に見えた）
+			var b2 := face * Basis(Vector3.UP, (rng.randf() - 0.5) * 0.7) * Basis.from_scale(Vector3(1.0, 0.92 + rng.randf() * 0.16, 1.0))
+			mm.set_instance_transform(k, Transform3D(b2, list[k]))
+			mm.set_instance_color(k, CROWD[rng.randi() % CROWD.size()])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "Crowd"
+		mmi.multimesh = mm
+		mmi.material_override = crowd_mat
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		course_root.add_child(mmi)
 
 	# 屋根の正面に場の名前
 	var lab := Label3D.new()
@@ -966,28 +925,62 @@ func _build_trees() -> void:
 		var q := at(i, off)
 		q.y = at(i, 0).y - 0.4 if inside else ground_y
 		spots.append([q, rng.randf_range(0.7, 1.5)])
+	# 樹冠は葉の塊を重ねた形を 2 種類（同じ形が並ぶと植木に見える）。葉の明暗と縁のちぎれはシェーダ（ゲームの look.js と同じ）
 	var trunk := CylinderMesh.new()
-	trunk.top_radius = 0.35
-	trunk.bottom_radius = 0.5
-	trunk.height = 3.0
-	var crown := SphereMesh.new()
-	crown.radius = 3.2
-	crown.height = 5.6
-	for part in [[trunk, Color(0.30, 0.22, 0.15), 1.5], [crown, Color(0.14, 0.32, 0.13), 5.2]]:
+	trunk.top_radius = 0.22
+	trunk.bottom_radius = 0.42
+	trunk.height = 4.0
+	trunk.radial_segments = 6
+	trunk.rings = 1
+	var leaf := Look.leaf()
+	ground_mats.append(leaf)
+	var put := func(mesh: Mesh, mat: Material, xs: Array, cs: Array) -> void:
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
-		mm.use_colors = true
-		mm.mesh = part[0]
-		mm.instance_count = spots.size()
-		for k in spots.size():
-			var s: float = spots[k][1]
-			mm.set_instance_transform(k, Transform3D(Basis().scaled(Vector3(s, s, s)), spots[k][0] + Vector3.UP * part[2] * s))
-			var c: Color = part[1]
-			mm.set_instance_color(k, c.lightened(rng.randf() * 0.15))
+		mm.use_colors = not cs.is_empty()
+		mm.mesh = mesh
+		mm.instance_count = xs.size()
+		for k in xs.size():
+			mm.set_instance_transform(k, xs[k])
+			if not cs.is_empty():
+				mm.set_instance_color(k, cs[k])
 		var mmi := MultiMeshInstance3D.new()
 		mmi.multimesh = mm
-		mmi.material_override = _mat(Color.WHITE, 0.95, true)
+		if mat != null:
+			mmi.material_override = mat
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF   # 影の布は馬群の周りにしか張らない。木は足もとの陰を置く
 		course_root.add_child(mmi)
+	var trunks: Array = []
+	var shades: Array = []
+	var crowns := [[], []]
+	var cols := [[], []]
+	for k in spots.size():
+		var q: Vector3 = spots[k][0]
+		var s: float = spots[k][1]
+		var t := rng.randf()
+		trunks.append(Transform3D(Basis.from_scale(Vector3(s, s, s)), q + Vector3.UP * 2.0 * s))
+		shades.append(Transform3D(Basis.from_scale(Vector3(5.2 * s, 1.0, 4.6 * s)), q + Vector3(0.0, 0.12, 0.0)))
+		crowns[k % 2].append(Transform3D(Basis(Vector3.UP, t * TAU) * Basis.from_scale(Vector3(3.9 * s, (3.5 + t * 1.6) * s, 3.9 * s)), q + Vector3.UP * 6.1 * s))
+		# 冬は半分ほどが落葉の色（常緑の木も残す）
+		cols[k % 2].append(Look.hsl(0.075 + t * 0.05, 0.36, 0.27) if winter and t < 0.55 else Look.hsl(0.245 + t * 0.07, 0.46, 0.255 + fposmod(t * 7.0, 1.0) * 0.07))
+	put.call(trunk, _mat(Color("#4a3b2c"), 1.0), trunks, [])
+	put.call(Look.mesh("crown_a"), leaf, crowns[0], cols[0])
+	put.call(Look.mesh("crown_b"), leaf, crowns[1], cols[1])
+	put.call(Look.shade_mesh(0.42), null, shades, [])
+	# 遠くの林の帯：敷地の端をぐるりと囲む（地平に何も無いと、走路が台の上に乗った模型に見えた）
+	var b: Dictionary = track.bounds
+	var c0 := Vector3((float(b.minX) + float(b.maxX)) / 2.0, ground_y, (float(b.minZ) + float(b.maxZ)) / 2.0)
+	var rx := (float(b.maxX) - float(b.minX)) * 1.2
+	var rz := (float(b.maxZ) - float(b.minZ)) * 1.2
+	var belt: Array = []
+	var bcol: Array = []
+	for k in 340:
+		var a := TAU * k / 340.0 + rng.randf() * 0.02
+		var f := 0.98 + rng.randf() * 0.16
+		var s := 7.0 + rng.randf() * 5.0
+		belt.append(Transform3D(Basis(Vector3.UP, rng.randf() * 6.0) * Basis.from_scale(Vector3(s * 1.7, s * (0.8 + rng.randf() * 0.5), s * 1.7)), c0 + Vector3(cos(a) * rx * f, s * 0.28, sin(a) * rz * f)))
+		bcol.append(Look.hsl(0.08, 0.3, 0.2) if winter and rng.randf() < 0.5 else Look.hsl(0.26 + rng.randf() * 0.06, 0.38, 0.17 + rng.randf() * 0.05))
+	put.call(Look.mesh("crown_far"), leaf, belt, bcol)
 
 
 # ------------------------------------------------------------------ カメラ
@@ -1032,6 +1025,8 @@ func set_camera(mode: String) -> void:
 func _process(delta: float) -> void:
 	if not race.is_empty():
 		_update_race(delta, false)
+	if n > 0:
+		_fit_shadow()
 	if cam_mode != "ride" or n == 0:
 		return
 	# 馬の目の高さ（2.4m）で内から 1/3 の位置を 16m/s で回る。進行方向の 25m 先を見る
@@ -1104,13 +1099,14 @@ func _start_race(r: Dictionary, build: Callable) -> void:
 	var dusk: bool = String(r.name).contains("有馬") or _args().get("light", "") == "dusk"
 	light = "dusk" if dusk else "day"
 	winter = dusk
+	race = r   # 馬場状態（濡れた照り）はコースを組むときに見る
 	load_course(r.course, r.surface, true)
-	race = r
 	# 発走位置は描く周回で決め直す（ゴール板から距離だけ手前）。直線だけのコース（新潟 1000m）も周回の上で見せる
 	race.start = fposmod(float(track.lap) - fmod(float(r.distance), float(track.lap)), float(track.lap))
 	race_t = 0.0
 	playing = true
 	runners = []
+	var shade := Look.shade_mesh(0.5)
 	var dist: float = r.distance
 	var dt: float = r.dt
 	for h in r.horses:
@@ -1129,6 +1125,13 @@ func _start_race(r: Dictionary, build: Callable) -> void:
 		var v_fin := (pos[k_fin] - pos[maxi(0, k_fin - 5)]) / (dt * mini(5, maxi(1, k_fin)))
 		var kp := _kick_particles(String(r.surface) != "turf")
 		node.add_child(kp)
+		# 足もとの柔らかい陰（日差しの影だけだと、宙に浮いた脚の下が明るいまま）
+		var sh := MeshInstance3D.new()
+		sh.mesh = shade
+		sh.scale = Vector3(0.72, 1.0, 1.55)
+		sh.position.y = 0.03
+		sh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		node.add_child(sh)
 		runners.append({ kick = kp, node = node, id = h.get("id", 0), frame = int(h.get("frame", 1)), mine = false, pos = pos, off = off, name = String(h.name), gate = int(h.gate), order = int(h.order),
 			time = float(h.time), t_fin = k_fin * dt, v_fin = v_fin, ph = randf(), yaw = 0.0, s = 0.0, v = 0.0 })
 	_build_gate(r.horses.size())

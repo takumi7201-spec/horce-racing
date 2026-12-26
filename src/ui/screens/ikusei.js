@@ -2009,7 +2009,7 @@ function cardEditView(app, go) {
       if (!stage || !canvas.isConnected) return;
       // 騎手の点のドラッグは騎手を作り直すので、動かした分をまとめて 1 コマに 1 回だけ当てる
       if (rigDirty) { rigDirty = false; stage.setRig(A.rig); }
-      stage.render(artRenderer(), canvas, 3, A.fx in I.SKILL_FX ? { kind: A.fx, time: A.fxT ?? 0, seed: base.hid ?? 1 } : null);
+      stage.render(artRenderer(), canvas, A.fx in I.SKILL_FX ? { kind: A.fx, time: A.fxT ?? 0, seed: base.hid ?? 1 } : null);
       hs = null;
       if (showHandles()) drawHandles();
     });

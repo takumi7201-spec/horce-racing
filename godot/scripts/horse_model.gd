@@ -7,12 +7,14 @@ extends Node3D
 ## **このモデルは +Z が前**（three.js 版と同じ）。置く側は +Z を進行方向へ向ける。
 ##
 ## Godot で足したもの（少しの磨き）：
-## - 毛の艶：縁の光（rim）を毛と顔に少し。真横から見たとき輪郭が背景に溶けなくなる
+## - 毛：短い毛の流れ・筋肉の起伏・縁の照り（shaders/look_fur.gdshader。ゲームの horsebatch.js と同じ）
 ## - 手綱：銜（bitL・bitR）から騎手の手（handL・handR）へ毎コマ張る（three.js 版の makeReins と同じ考え）
 ## - 蹴り上げ：後ろ脚の蹄から芝の塊・砂を後ろ上へ飛ばす（前に散らすと足もとのごみに見えた。落とし穴 89）
 ## - コーナーの内傾：曲率と速さから胴を内へ少し倒す
 
 const HORSE_SCENE := preload("res://assets/horse/horse.glb")
+const Look := preload("res://scripts/look.gd")
+const FUR := ["hide", "face", "legLow", "lidSkin", "white"]   # 毛のシェーダを当てる材質（ゲームの horsebatch.js の FUR）
 const STRIDE := 7.0
 const EAR_TILT := 0.12
 const LEGS := [["LF", true, 0.50, 0.25], ["RF", true, 0.62, 0.75], ["LH", false, 0.00, 0.00], ["RH", false, 0.12, 0.50]]
@@ -112,10 +114,9 @@ func _apply_skin(root: Node, meta: Dictionary, tex: Dictionary) -> void:
 		if tex.has(nm):
 			m.albedo_texture = tex[nm]
 			m.albedo_color = Color.WHITE
-		if nm == "hide" or nm == "face" or nm == "legLow":
-			m.rim_enabled = true
-			m.rim = 0.22
-			m.rim_tint = 0.6
+		if FUR.has(nm):
+			_mats[nm] = Look.fur(m.albedo_color, m.albedo_texture, m.roughness)
+			return _mats[nm]
 		_mats[nm] = m
 		return m
 	for mi in root.find_children("*", "MeshInstance3D", true, false):

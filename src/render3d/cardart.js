@@ -92,30 +92,6 @@ function stickerOf(maskUrl, head = null) {
 }
 
 /**
- * 背景のぼかし（被写界深度）を絵に焼き込む。CSS の filter: blur を一覧のカードすべてに掛けると、
- * 傾けたりホロが動いたりするたびにぼかし直しになって重かった。canvas の filter が無い環境（古い Safari）では null を返し、
- * 画面側が今までどおり CSS でぼかす。
- */
-function bakeBlur(url) {
-  const probe = document.createElement('canvas').getContext('2d');
-  if (!probe || typeof probe.filter !== 'string') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = W; c.height = H;
-      const g = c.getContext('2d');
-      g.filter = 'blur(6px) saturate(1.1) brightness(1.06)';
-      // 端がぼけて透けないよう、少し大きく描く（以前の CSS の scale(1.03) と同じ）
-      g.drawImage(img, -W * 0.015 - 8, -H * 0.015 - 8, W * 1.03 + 16, H * 1.03 + 16);
-      resolve(c.toDataURL('image/jpeg', 0.9));
-    };
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
-}
-
-/**
  * カードの絵を撮る。card は sim/data/cards.js の 1 枚。
  * @returns {Promise<{bg:string, fg:string, ring:string|null, sun:{x:number,y:number,visible:boolean}, sticker:{url:string,w:number,h:number,focus:{x:number,y:number}}|null}>}
  */
@@ -157,16 +133,25 @@ export function cardArtIfReady(card) {
 // ---------------------------------------------------------------- 撮った絵を残す
 // 1 枚撮るのに WebGL で舞台を組んで描くので、79 枚の一覧を開くたびに撮り直すと重い。ブラウザの IndexedDB に残す。
 // 鍵は絵に効くカードの値（構え・毛色・白斑・勝負服など）と ART_VER。撮影の舞台（photostage.js）を変えたら ART_VER を上げる。
-const ART_VER = 2;   // 2: ステッカー（sticker）を足した（相手の馬・背景は鍵の値に入るので、足しても上げなくてよい）
+// 2: ステッカー（sticker）を足した（相手の馬・背景は鍵の値に入るので、足しても上げなくてよい）
+// 3: 観戦と同じ地面・空・毛のシェーダと、奥行きに合わせたぼけ（落とし穴 154）
+const ART_VER = 3;
 const artKey = (c) => `${ART_VER}:${c.id}:${JSON.stringify([c.hid, c.artCoat ?? c.coat, c.marks, c.surface, c.shot, c.desert, c.silks ?? null, c.facing ?? null, c.pose ?? null, c.gate ?? null, c.phase ?? null, c.legPose ?? null, c.rivals ?? null, c.backdrop ?? null, c.wind ?? null, c.gear ?? null, ...(c.camera ? [c.camera] : []), ...(c.frame ? [{ frame: c.frame }] : []), ...(c.rig ? [c.rig] : []), ...(c.fxArt ? [{ fx: c.fxArt, d3: 2, ...(c.fxT ? { t: c.fxT } : {}) }] : [])])}`;
 let dbp = null;
 function db() {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   dbp ??= new Promise((resolve) => {
     try {
-      const rq = indexedDB.open('keiba-cardart', 1);
-      rq.onupgradeneeded = () => rq.result.createObjectStore('art');
-      rq.onsuccess = () => resolve(rq.result);
+      // 絵の版を上げたら、前の版の絵は捨てる（鍵に版が入っているので二度と読まれず、置き場所だけを取る）
+      const rq = indexedDB.open('keiba-cardart', ART_VER);
+      rq.onupgradeneeded = () => {
+        const d = rq.result;
+        if (d.objectStoreNames.contains('art')) d.deleteObjectStore('art');
+        d.createObjectStore('art');
+      };
+      // 別のタブが前の版を開いたままなら、待たずに残さず撮る（待つとカードの絵がずっと出ない）
+      rq.onblocked = () => resolve(null);
+      rq.onsuccess = () => { rq.result.onversionchange = () => { rq.result.close(); dbp = Promise.resolve(null); }; resolve(rq.result); };
       rq.onerror = () => resolve(null);
     } catch { resolve(null); }
   });
@@ -206,12 +191,12 @@ function shoot(card) {
       rivals: (card.rivals ?? []).map((r, i) => ({ id: r.hid ?? (card.hid ?? 1) + 101 + i, coat: r.coat, gate: r.gate ?? 2, frame: r.frame ?? 1, marks: r.marks ?? null, silks: r.silks ?? null, dx: r.dx, dz: r.dz, phase: r.phase })),
     });
     const ring = v.mask ? await ringOf(v.mask) : null;
-    const baked = await bakeBlur(v.background);
     const sticker = v.mask ? await stickerOf(v.mask, v.head) : null;
     // エフェクトの後ろの層は使わない（3D のエフェクトは馬との前後を深度で決めた 1 枚にする）。以前は「透明の 1 画素」のつもりで
     // 半透明の青の 1 画素（RGBA 0,0,255,127）を後ろの層に敷いていて、カードの背景全体が紫がかった（「カード作成後、背景が紫になる」）
     const fx = v.fx ? { back: null, front: v.fx } : null;
-    return { bg: baked ?? v.background, bgBaked: !!baked, fg: v.subject, ring, sun: v.sun, sticker, fx };
+    // 背景のぼけは撮影の舞台が奥行きに合わせて焼き込む（photostage.js の makeLens）
+    return { bg: v.background, bgBaked: true, fg: v.subject, ring, sun: v.sun, sticker, fx };
   });
   chain = p.catch(() => {});
   return p;
